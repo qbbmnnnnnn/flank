@@ -22,6 +22,7 @@ import {
   isTauriRuntime,
   listenOnWebview,
   type AnchorSide,
+  type DockPanelDiscardPayload,
   type DockPanelOpenPayload,
   type DockRailResizePayload,
   type Note,
@@ -71,7 +72,9 @@ let unlistenClose: (() => void) | undefined;
 let unlistenFocus: (() => void) | undefined;
 let unlistenNotesChanged: (() => void) | undefined;
 let unlistenRailResize: (() => void) | undefined;
+let unlistenDiscard: (() => void) | undefined;
 let saveQueue: Promise<Note | null> = Promise.resolve(null);
+let editorGeneration = 0;
 
 const previewLines = computed<PreviewLine[]>(() => parseMarkdown(activeNote.value?.body ?? ""));
 /** Paper plus the ink contrast decided from the rendered paper color. */
@@ -296,8 +299,9 @@ function derivedTitle(body: string) {
   return line.replace(/^\s*(?:#{1,6}|[-*>]|☐|☑)\s*/, "").replace(/[*_`~]/g, "").slice(0, 28);
 }
 
-async function persistDraft(): Promise<Note | null> {
+async function persistDraft(generation: number): Promise<Note | null> {
   window.clearTimeout(saveTimer);
+  if (generation !== editorGeneration || mode.value !== "edit") return null;
   const body = draftBody.value;
   if (!draftTitle.value.trim() && !body.trim() && isNew.value && !draftTarget.value) {
     setSaveState("idle");
@@ -319,6 +323,10 @@ async function persistDraft(): Promise<Note | null> {
       const now = Date.now();
       saved = { id: crypto.randomUUID(), title, body, color: draftColor.value, createdAtMs: now, updatedAtMs: now, archivedAtMs: null, deletedAtMs: null, sortKey: String(now), textDirection: "automatic", revision: 1 };
     }
+    // A delete/archive request can invalidate this editor while an IPC save is
+    // already in flight. The write may finish, but its stale result must never
+    // revive the discarded editor or poison the next editing session.
+    if (generation !== editorGeneration) return saved;
     draftTarget.value = saved;
     activeNote.value = saved;
     isNew.value = false;
@@ -326,6 +334,7 @@ async function persistDraft(): Promise<Note | null> {
     await emitToDock(DOCK_BRIDGE.save, { note: saved, isNew: previous === null });
     return saved;
   } catch (cause) {
+    if (generation !== editorGeneration) return null;
     console.error("Flank: saving the note failed", { color: draftColor.value, cause });
     setSaveState("error", cause);
     return null;
@@ -333,8 +342,35 @@ async function persistDraft(): Promise<Note | null> {
 }
 
 function flushSave(): Promise<Note | null> {
-  saveQueue = saveQueue.then(persistDraft, persistDraft);
+  const generation = editorGeneration;
+  const persist = () => persistDraft(generation);
+  saveQueue = saveQueue.then(persist, persist);
   return saveQueue;
+}
+
+function discardEditorState() {
+  editorGeneration += 1;
+  window.clearTimeout(saveTimer);
+  open.value = false;
+  edgeStaged.value = false;
+  mode.value = "closed";
+  activeNote.value = null;
+  draftTarget.value = null;
+  isNew.value = false;
+  isPlaceholder.value = false;
+  draftTitle.value = "";
+  draftBody.value = "";
+  editorSession.value += 1;
+  setSaveState("idle");
+}
+
+async function handleDiscard(payload: DockPanelDiscardPayload) {
+  const currentId = draftTarget.value?.id ?? activeNote.value?.id;
+  if (currentId === payload.noteId) discardEditorState();
+  // Wait for a save that had already crossed the IPC boundary. The Dock will
+  // reload the resulting revision before applying delete/archive.
+  await saveQueue;
+  await emitToDock(DOCK_BRIDGE.discarded, { requestId: payload.requestId });
 }
 
 function editNote() {
@@ -482,6 +518,7 @@ onMounted(async () => {
   unlistenOpen = await listenOnWebview<DockPanelOpenPayload>(DOCK_BRIDGE.open, (payload) => void handleOpen(payload));
   unlistenClose = await listenOnWebview<null>(DOCK_BRIDGE.close, () => void handleClose());
   unlistenRailResize = await listenOnWebview<DockRailResizePayload>(DOCK_BRIDGE.railResize, (payload) => { railWidth.value = payload.railWidth; });
+  unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
   window.addEventListener("keydown", onWindowKeydown);
 
   try {
@@ -516,6 +553,7 @@ onUnmounted(() => {
   unlistenFocus?.();
   unlistenNotesChanged?.();
   unlistenRailResize?.();
+  unlistenDiscard?.();
   window.removeEventListener("keydown", onWindowKeydown);
   panelAnimation?.kill();
   if (root.value) gsap.killTweensOf(root.value.querySelectorAll("*"));

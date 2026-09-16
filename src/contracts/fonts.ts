@@ -15,8 +15,8 @@ export interface NoteFontOption {
  */
 const NOTE_FONT_FALLBACK = `Geist, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
 
-/** TsangerYuYangT W03 is the regular weight, so it is the shipped default. */
-export const DEFAULT_NOTE_FONT = "yuyang";
+/** Noty Happy is the default face for new installations and reset settings. */
+export const DEFAULT_NOTE_FONT = "happy";
 
 /**
  * Note body fonts. `name` is the Chinese label and doubles as the i18n source

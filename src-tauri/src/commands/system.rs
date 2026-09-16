@@ -354,13 +354,16 @@ pub fn show_main_notification(
     message: String,
     kind: Option<String>,
 ) -> Result<(), String> {
-    // Show without stealing keyboard focus from the note editor.
+    // Dock actions must not reveal or restore the main window just to display
+    // feedback. Deliver the toast only when the user already has the main
+    // window visible; hidden/minimized windows remain untouched.
     let main = app.get_webview_window("main")
         .ok_or_else(|| "main window is unavailable".to_string())?;
-    if main.is_minimized().map_err(|error| error.to_string())? {
-        main.unminimize().map_err(|error| error.to_string())?;
+    let visible = main.is_visible().map_err(|error| error.to_string())?;
+    let minimized = main.is_minimized().map_err(|error| error.to_string())?;
+    if !visible || minimized {
+        return Ok(());
     }
-    main.show().map_err(|error| error.to_string())?;
     let payload = MainNotification {
         message,
         kind: kind.unwrap_or_else(|| "info".to_string()),

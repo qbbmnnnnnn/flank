@@ -30,6 +30,15 @@ export interface DockPanelSavePayload {
   isNew: boolean;
 }
 
+export interface DockPanelDiscardPayload {
+  noteId: string;
+  requestId: string;
+}
+
+export interface DockPanelDiscardedPayload {
+  requestId: string;
+}
+
 export interface DockRailResizePayload {
   railWidth: number;
 }
@@ -38,6 +47,8 @@ export const DOCK_BRIDGE = {
   open: "dock-panel:open",
   close: "dock-panel:close",
   save: "dock-panel:save",
+  discard: "dock-panel:discard",
+  discarded: "dock-panel:discarded",
   blurred: "dock-panel:blurred",
   requestClose: "dock-panel:request-close",
   createNote: "dock:create-note",

@@ -17,6 +17,7 @@ import {
   isMacOS,
   isTauriRuntime,
   listenOnWebview,
+  type DockPanelDiscardedPayload,
   type DockPanelSavePayload,
   type Note,
 } from "./bridge";
@@ -83,6 +84,7 @@ let controlsTimeline: gsap.core.Timeline | undefined;
 let noteListObserver: ResizeObserver | undefined;
 let pendingCloseTimer: number | undefined;
 let unlistenPanelSave: (() => void) | undefined;
+let unlistenPanelDiscarded: (() => void) | undefined;
 let unlistenPanelBlurred: (() => void) | undefined;
 let unlistenPanelRequestClose: (() => void) | undefined;
 let unlistenCreateNote: (() => void) | undefined;
@@ -99,6 +101,7 @@ let nativeHoveredNoteId: string | null = null;
 let nativePressedNoteId: string | null = null;
 let nativeClickTimer: number | undefined;
 let lastDomClick = { noteId: "", at: 0 };
+const pendingDiscards = new Map<string, { resolve: () => void; reject: (cause: Error) => void; timer: number }>();
 
 type DockNativePointerEvent = { phase: "enter" | "move" | "leave" | "down" | "up"; x: number; y: number; primaryPressed: boolean };
 
@@ -299,6 +302,47 @@ function onPanelSave(payload: DockPanelSavePayload) {
     setupNoteSortable();
     updateScrollEdges();
   });
+}
+
+function onPanelDiscarded(payload: DockPanelDiscardedPayload) {
+  const pending = pendingDiscards.get(payload.requestId);
+  if (!pending) return;
+  window.clearTimeout(pending.timer);
+  pendingDiscards.delete(payload.requestId);
+  pending.resolve();
+}
+
+async function prepareOpenNoteMutation(note: Note): Promise<Note> {
+  if (!panelOpen.value || activeNoteId.value !== note.id) return note;
+
+  const requestId = crypto.randomUUID();
+  const discarded = new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      pendingDiscards.delete(requestId);
+      reject(new Error("dock panel discard timed out"));
+    }, 3000);
+    pendingDiscards.set(requestId, { resolve, reject, timer });
+  });
+
+  try {
+    await emitToPanel(DOCK_BRIDGE.discard, { noteId: note.id, requestId });
+    await discarded;
+  } catch (cause) {
+    const pending = pendingDiscards.get(requestId);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pendingDiscards.delete(requestId);
+    }
+    throw cause;
+  }
+
+  // A save may already have been executing when discard was requested. Read
+  // back its final revision so the following optimistic mutation cannot use
+  // the stale revision held by the rail.
+  const persisted = await noteService.list({ scope: "active", query: "" });
+  const current = persisted.find((item) => item.id === note.id);
+  if (!current) throw new Error("note no longer exists");
+  return current;
 }
 
 function onPanelBlurred() {
@@ -604,7 +648,8 @@ function onTabClick(note: Note, event: MouseEvent) {
 
 async function archiveNote(note: Note) {
   try {
-    if (isTauriRuntime()) await noteService.archive({ id: note.id, expectedRevision: note.revision });
+    const current = isTauriRuntime() ? await prepareOpenNoteMutation(note) : note;
+    if (isTauriRuntime()) await noteService.archive({ id: current.id, expectedRevision: current.revision });
     notes.value = notes.value.filter((item) => item.id !== note.id);
     quickSetters.delete(findTab(note.id) as HTMLElement);
     if (activeNoteId.value === note.id) await closePanel();
@@ -617,7 +662,8 @@ async function archiveNote(note: Note) {
 
 async function deleteNote(note: Note) {
   try {
-    if (isTauriRuntime()) await noteService.delete({ id: note.id, expectedRevision: note.revision });
+    const current = isTauriRuntime() ? await prepareOpenNoteMutation(note) : note;
+    if (isTauriRuntime()) await noteService.delete({ id: current.id, expectedRevision: current.revision });
     notes.value = notes.value.filter((item) => item.id !== note.id);
     quickSetters.delete(findTab(note.id) as HTMLElement);
     if (activeNoteId.value === note.id) await closePanel();
@@ -950,6 +996,7 @@ onMounted(async () => {
   }
 
   unlistenPanelSave = await listenOnWebview<DockPanelSavePayload>(DOCK_BRIDGE.save, onPanelSave);
+  unlistenPanelDiscarded = await listenOnWebview<DockPanelDiscardedPayload>(DOCK_BRIDGE.discarded, onPanelDiscarded);
   unlistenPanelBlurred = await listenOnWebview<null>(DOCK_BRIDGE.blurred, onPanelBlurred);
   unlistenPanelRequestClose = await listenOnWebview<null>(DOCK_BRIDGE.requestClose, onPanelRequestClose);
   unlistenCreateNote = await listenOnWebview<null>(DOCK_BRIDGE.createNote, () => void createNote());
@@ -972,6 +1019,12 @@ onUnmounted(() => {
   pendingRailMove = undefined;
   noteListObserver?.disconnect();
   unlistenPanelSave?.();
+  unlistenPanelDiscarded?.();
+  pendingDiscards.forEach(({ reject, timer }) => {
+    window.clearTimeout(timer);
+    reject(new Error("Dock unmounted"));
+  });
+  pendingDiscards.clear();
   unlistenPanelBlurred?.();
   unlistenPanelRequestClose?.();
   unlistenCreateNote?.();
