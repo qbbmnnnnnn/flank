@@ -54,6 +54,7 @@
 :root[data-theme="dark"] .section-icon { color:var(--muted); background:var(--surface-subtle); }
 :root[data-theme="dark"] .new-note-button { background:#246ada; color:#fff; box-shadow:0 5px 0 #253958; }
 :root[data-theme="dark"] :is(.clear-trash-button,.delete-forever,.danger-action,.trash-alert) { background:#402633; color:var(--danger); }
+:root[data-theme="dark"] .record-card .view-note { background:var(--surface-subtle); color:var(--muted); }
 :root[data-theme="dark"] .recent-card { box-shadow:3px 5px 0 #0d1119; }
 /* Keep card text legible on the dimmed paper, including Markdown headings. */
 :root[data-theme="dark"] .note-card { --text:var(--note-ink,#10213b); color:var(--text); }
@@ -92,3 +93,10 @@
 :root[data-theme="dark"] .note-editor :is(.editor-heading b,.format-bar button) { color:var(--muted); }
 :root[data-theme="dark"] .note-editor .format-bar { background:var(--surface-subtle); }
 :root[data-theme="dark"] .note-editor .editor-task-box { border-color:var(--muted); }
+/* The read-only preview shares the editor's surface, so it follows the same dark palette. */
+:root[data-theme="dark"] .detail-preview .card-preview { color:var(--text); }
+:root[data-theme="dark"] .detail-preview-meta { color:var(--muted-2); }
+:root[data-theme="dark"] .detail-preview .card-preview .cv-box { border-color:var(--muted); }
+:root[data-theme="dark"] .detail-preview .card-preview .cv-quote { color:var(--muted); }
+:root[data-theme="dark"] .detail-preview .card-preview code { background:rgba(255,255,255,.09); }
+:root[data-theme="dark"] .detail-preview .card-preview a { color:var(--accent); }

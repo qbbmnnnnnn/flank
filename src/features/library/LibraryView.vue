@@ -7,6 +7,7 @@ import type Sortable from "sortablejs";
 import {
   AlertCircle,
   Archive as ArchiveIcon,
+  Eye,
   Pencil,
   Grid2X2,
   List,
@@ -41,6 +42,8 @@ const deleteTarget = ref<NoteRecord | null>(null);
 const clearTrashConfirm = ref(false);
 const clearingTrash = ref(false);
 const editorOpen = ref(false);
+const previewNote = ref<NoteRecord | null>(null);
+const previewOpen = ref(false);
 const settingsOpen = ref(false);
 const viewMode = ref<"grid" | "list">((localStorage.getItem("flank-library-view") as "grid" | "list") || "grid");
 const searchInput = ref<HTMLInputElement | null>(null);
@@ -144,10 +147,29 @@ async function selectNote(id: string | null, open = false) {
   if (open && id !== null) editorKey.value = id;
 }
 
+function openPreview(note: NoteRecord) {
+  closeContextMenu();
+  previewNote.value = note;
+  previewOpen.value = true;
+}
+
+function closePreview() {
+  previewOpen.value = false;
+  previewNote.value = null;
+}
+
+function onPreviewClick(event: MouseEvent) {
+  const link = (event.target as HTMLElement).closest<HTMLAnchorElement>("a[href]");
+  if (!link) return;
+  event.preventDefault();
+  void openExternalUrl(link.href);
+}
+
 async function chooseScope(next: NoteScope) {
   if (scope.value === next) return;
   if (editorOpen.value && !(await closeEditor())) return;
   closeContextMenu();
+  closePreview();
   scope.value = next;
   query.value = "";
   void loadNotes();
@@ -216,8 +238,10 @@ async function mutate(note: NoteRecord, action: "archive" | "unarchive" | "delet
         revision: item.revision + 1,
       });
     }
-    showToast(action === "archive" ? t('已归档') : action === "unarchive" ? t('已恢复到展示中') : action === "delete" ? t('已移到最近删除') : note.archivedAtMs ? t('已恢复到归档') : t('已恢复到展示中'), "success");
+    const restoredTitle = note.title || t('无标题便签');
+    showToast(action === "archive" ? t('已归档') : action === "unarchive" ? t('已恢复到展示中') : action === "delete" ? t('已移到最近删除') : note.archivedAtMs ? t('“{title}”已恢复到归档', { title: restoredTitle }) : t('“{title}”已恢复到展示中', { title: restoredTitle }), "success");
     editorOpen.value = false;
+    if (previewNote.value?.id === note.id) closePreview();
     await loadNotes();
   } catch {
     showToast(t('操作失败，请刷新后重试'), "error");
@@ -230,6 +254,7 @@ async function permanentlyDelete() {
   try {
     if (isDesktop) await noteService.permanentlyDelete({ id: note.id, expectedRevision: note.revision });
     else demoNotes.value = demoNotes.value.filter((item) => item.id !== note.id);
+    if (previewNote.value?.id === note.id) closePreview();
     deleteTarget.value = null;
     showToast(t('便签已永久删除'), "success");
     await loadNotes();
@@ -480,11 +505,12 @@ function closeContextMenu() {
   contextMenu.value = null;
 }
 
-function contextAction(action: "edit" | "archive" | "unarchive" | "restore" | "delete" | "permanentlyDelete") {
+function contextAction(action: "view" | "edit" | "archive" | "unarchive" | "restore" | "delete" | "permanentlyDelete") {
   const note = contextMenu.value?.note;
   closeContextMenu();
   if (!note) return;
-  if (action === "edit") void selectNote(note.id, true);
+  if (action === "view") openPreview(note);
+  else if (action === "edit") void selectNote(note.id, true);
   else if (action === "archive") void mutate(note, "archive");
   else if (action === "unarchive") void mutate(note, "unarchive");
   else if (action === "restore") void mutate(note, "restore");
@@ -543,6 +569,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     else if (clearTrashConfirm.value) clearTrashConfirm.value = false;
     else if (settingsOpen.value) settingsOpen.value = false;
     else if (editorOpen.value) void closeEditor();
+    else if (previewOpen.value) closePreview();
   }
 }
 
@@ -667,8 +694,9 @@ onUnmounted(() => {
       <div v-else class="records-scroll" :class="scope">
         <div class="group-title"><h2>{{ scope === 'archived' ? t('归档记录') : t('待处理') }}</h2><span>{{ notes.length }} ITEMS</span></div>
         <article v-for="note in notes" :key="note.id" class="record-card" :style="notePaperStyle(note.color)" @contextmenu.prevent="openContextMenu(note, $event)">
-          <span class="record-color" :class="{ dot: scope === 'deleted' }"></span>
+          <span class="record-color" aria-hidden="true"></span>
           <div><b>{{ note.title || t('无标题便签') }}</b><p class="card-preview" v-html="cardPreview(note.body)"></p><small v-if="scope === 'archived'">{{ t('归档于') }} {{ formatTime(note.archivedAtMs || note.updatedAtMs) }}　·　{{ noteTag(note) }}</small><small v-else class="days-left">{{ retention(note).toUpperCase() }}</small></div>
+          <button class="view-note" type="button" :aria-label="t('查看便签：{title}', { title: note.title || t('无标题便签') })" :title="t('查看')" @click="openPreview(note)">{{ t('查看') }}</button>
           <button type="button" @click="mutate(note, scope === 'archived' ? 'unarchive' : 'restore')">{{ scope === 'archived' ? t('恢复便签') : t('恢复') }}</button>
           <button v-if="scope === 'deleted'" class="delete-forever" type="button" @click="deleteTarget = note">{{ t('永久删除') }}</button>
           <button v-else-if="scope === 'archived'" class="delete-forever" type="button" @click="mutate(note, 'delete')">{{ t('删除') }}</button>
@@ -688,6 +716,28 @@ onUnmounted(() => {
       <NoteEditor ref="noteEditor" :key="editorKey" :note="selected" @saved="onEditorSaved" />
     </section>
 
+    <button v-if="previewOpen && previewNote" class="note-detail-dismiss" type="button" :aria-label="t('关闭便签详情')" @click="closePreview"></button>
+    <section v-if="previewOpen && previewNote" class="note-detail" :aria-label="t('便签详情')">
+      <header class="detail-toolbar">
+        <button class="editor-close" type="button" :aria-label="t('关闭便签详情')" @click="closePreview">×</button>
+        <div class="detail-actions">
+          <button type="button" @click="mutate(previewNote, scope === 'archived' ? 'unarchive' : 'restore')">{{ t('恢复') }}</button>
+          <button v-if="scope === 'deleted'" class="danger-action" type="button" @click="deleteTarget = previewNote">{{ t('永久删除') }}</button>
+          <button v-else class="danger-action" type="button" @click="mutate(previewNote, 'delete')">{{ t('删除') }}</button>
+        </div>
+      </header>
+      <div class="detail-preview" @click="onPreviewClick">
+        <h2 class="detail-preview-title">{{ previewNote.title || t('无标题便签') }}</h2>
+        <small class="detail-preview-meta">{{ scope === 'archived' ? `${t('归档于')} ${formatTime(previewNote.archivedAtMs || previewNote.updatedAtMs)}　·　${noteTag(previewNote)}` : retention(previewNote) }}</small>
+        <div class="detail-preview-body">
+          <template v-for="(segment, idx) in cardSegments(previewNote.body)" :key="idx">
+            <p v-if="segment.kind === 'text'" class="card-preview" v-html="segment.html"></p>
+            <MarkdownImage v-else class="card-image" :src="segment.src" :alt="segment.alt" />
+          </template>
+        </div>
+      </div>
+    </section>
+
     <Transition name="modal-fade"><div v-if="settingsOpen" class="settings-modal-backdrop" @click.self="settingsOpen = false"><SettingsView @close="settingsOpen = false" /></div></Transition>
     <div v-if="deleteTarget" class="modal-backdrop" @click.self="deleteTarget = null"><section class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><span class="dialog-icon">!</span><h2 id="delete-title">{{ t('永久删除这张便签？') }}</h2><p>{{ t('“{title}”将立即从此设备移除，此操作无法撤销。', { title: deleteTarget.title || t('无标题便签') }) }}</p><div><button type="button" @click="deleteTarget = null">{{ t('取消') }}</button><button class="confirm-danger" type="button" @click="permanentlyDelete">{{ t('永久删除') }}</button></div></section></div>
     <div v-if="clearTrashConfirm" class="modal-backdrop" @click.self="clearTrashConfirm = false"><section class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-trash-title"><span class="dialog-icon">!</span><h2 id="clear-trash-title">{{ t('清空所有删除项？') }}</h2><p>{{ t('最近删除中的 {count} 张便签将从此设备永久移除，此操作无法撤销。', { count: notes.length }) }}</p><div><button type="button" :disabled="clearingTrash" @click="clearTrashConfirm = false">{{ t('取消') }}</button><button class="confirm-danger" type="button" :disabled="clearingTrash" @click="clearTrash">{{ clearingTrash ? t('正在清空…') : t('清空删除项') }}</button></div></section></div>
@@ -700,10 +750,12 @@ onUnmounted(() => {
           <button type="button" role="menuitem" class="danger" @click="contextAction('delete')"><Trash2 aria-hidden="true" />{{ t('删除') }}</button>
         </template>
         <template v-else-if="scope === 'archived'">
+          <button type="button" role="menuitem" @click="contextAction('view')"><Eye aria-hidden="true" />{{ t('查看') }}</button>
           <button type="button" role="menuitem" @click="contextAction('unarchive')"><RotateCcw aria-hidden="true" />{{ t('恢复') }}</button>
           <button type="button" role="menuitem" class="danger" @click="contextAction('delete')"><Trash2 aria-hidden="true" />{{ t('删除') }}</button>
         </template>
         <template v-else>
+          <button type="button" role="menuitem" @click="contextAction('view')"><Eye aria-hidden="true" />{{ t('查看') }}</button>
           <button type="button" role="menuitem" @click="contextAction('restore')"><RotateCcw aria-hidden="true" />{{ t('恢复') }}</button>
           <button type="button" role="menuitem" class="danger" @click="contextAction('permanentlyDelete')"><Trash2 aria-hidden="true" />{{ t('永久删除') }}</button>
         </template>
