@@ -49,6 +49,10 @@ const viewMode = ref<"grid" | "list">((localStorage.getItem("flank-library-view"
 const searchInput = ref<HTMLInputElement | null>(null);
 const libraryRoot = ref<HTMLElement | null>(null);
 const noteList = ref<HTMLElement | null>(null);
+const editorPanel = ref<HTMLElement | null>(null);
+const editorDismiss = ref<HTMLButtonElement | null>(null);
+const previewPanel = ref<HTMLElement | null>(null);
+const previewDismiss = ref<HTMLButtonElement | null>(null);
 const contextMenu = ref<{ note: NoteRecord; x: number; y: number } | null>(null);
 const contextMenuEl = ref<HTMLElement | null>(null);
 let animationContext: gsap.Context | undefined;
@@ -140,20 +144,101 @@ async function loadNotes(preferredId?: string, options?: { silent?: boolean }) {
 }
 
 async function selectNote(id: string | null, open = false) {
-  if (id !== null && editorOpen.value && id !== selectedId.value && !(await closeEditor())) return;
+  const shouldOpen = open && id !== null;
+  // Switching notes or leaving the editor closes the sheet first, so its exit
+  // animation always runs in front of the next editing session.
+  if (editorOpen.value && (id !== selectedId.value || !shouldOpen) && !(await closeEditor())) return;
   selectedId.value = id;
   isNew.value = false;
-  editorOpen.value = open && id !== null;
-  if (open && id !== null) editorKey.value = id;
+  const wasOpen = editorOpen.value;
+  editorOpen.value = shouldOpen;
+  if (id === null || !open) return;
+  editorKey.value = id;
+  if (!wasOpen) void playDetailEntrance("editor");
+}
+
+// ---------------------------------------------------------------------------
+// Detail sheet entrance / exit (mirrors the Dock note animation)
+// ---------------------------------------------------------------------------
+
+type DetailKind = "editor" | "preview";
+/** The sheet is anchored to the right edge, so inward is −X just like the Dock's right rail. */
+const DETAIL_INWARD = -1;
+const detailTimelines = new Map<DetailKind, gsap.core.Timeline>();
+let previewToken = 0;
+
+function detailNodes(kind: DetailKind) {
+  return kind === "editor"
+    ? { panel: editorPanel.value, dismiss: editorDismiss.value }
+    : { panel: previewPanel.value, dismiss: previewDismiss.value };
+}
+
+function isReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function killDetailAnimation(kind: DetailKind) {
+  detailTimelines.get(kind)?.kill();
+  detailTimelines.delete(kind);
+}
+
+/** Paper swings in from beyond the screen edge, overshoots its resting spot, then settles. */
+async function playDetailEntrance(kind: DetailKind) {
+  // The sheet is mounted by `v-if`, so its ref only exists after the DOM update.
+  await nextTick();
+  const { panel, dismiss } = detailNodes(kind);
+  if (!panel) return;
+  killDetailAnimation(kind);
+  gsap.killTweensOf([panel, dismiss]);
+  if (isReducedMotion()) {
+    gsap.set([panel, dismiss], { clearProps: "transform,opacity,visibility" });
+    return;
+  }
+  const offscreenX = -(panel.offsetWidth + 128) * DETAIL_INWARD;
+  gsap.set(panel, { x: offscreenX, rotation: -9 * DETAIL_INWARD, autoAlpha: 0, transformOrigin: "right 42%" });
+  gsap.set(dismiss, { autoAlpha: 0 });
+  detailTimelines.set(kind, gsap.timeline({ defaults: { overwrite: "auto" } })
+    .set(panel, { autoAlpha: 1 }, 0)
+    .to(dismiss, { autoAlpha: 1, duration: .34, ease: "power2.out" }, 0)
+    .to(panel, { x: 12 * DETAIL_INWARD, rotation: 2.2 * DETAIL_INWARD, duration: .56, ease: "power3.out" }, 0)
+    .to(panel, { x: 0, rotation: 0, duration: .3, ease: "back.out(1.7)", clearProps: "transform,opacity,visibility" }));
+}
+
+/** The sheet pulls inward, then follows its entrance path back off screen while the backdrop fades. */
+async function playDetailExit(kind: DetailKind) {
+  const { panel, dismiss } = detailNodes(kind);
+  if (!panel) return;
+  killDetailAnimation(kind);
+  gsap.killTweensOf([panel, dismiss]);
+  if (isReducedMotion()) return;
+  const offscreenX = -(panel.offsetWidth + 128) * DETAIL_INWARD;
+  let timeline!: gsap.core.Timeline;
+  await new Promise<void>((resolve) => {
+    timeline = gsap.timeline({ defaults: { overwrite: "auto" }, onComplete: resolve, onInterrupt: resolve });
+    detailTimelines.set(kind, timeline);
+    timeline
+      .to(panel, { x: 10 * DETAIL_INWARD, rotation: -1.5 * DETAIL_INWARD, duration: .1, ease: "power1.out" }, 0)
+      .to(dismiss, { autoAlpha: 0, duration: .34, ease: "power2.in" }, 0)
+      .to(panel, { x: offscreenX, rotation: 8 * DETAIL_INWARD, autoAlpha: 0, duration: .28, ease: "power3.in" }, .1);
+  });
+  if (detailTimelines.get(kind) === timeline) detailTimelines.delete(kind);
 }
 
 function openPreview(note: NoteRecord) {
   closeContextMenu();
+  const wasOpen = previewOpen.value;
+  previewToken += 1;
   previewNote.value = note;
   previewOpen.value = true;
+  if (!wasOpen) void playDetailEntrance("preview");
 }
 
-function closePreview() {
+async function closePreview() {
+  if (!previewOpen.value) return;
+  const token = ++previewToken;
+  await playDetailExit("preview");
+  // A preview opened while this one was leaving keeps its own sheet on screen.
+  if (token !== previewToken) return;
   previewOpen.value = false;
   previewNote.value = null;
 }
@@ -169,7 +254,7 @@ async function chooseScope(next: NoteScope) {
   if (scope.value === next) return;
   if (editorOpen.value && !(await closeEditor())) return;
   closeContextMenu();
-  closePreview();
+  void closePreview();
   scope.value = next;
   query.value = "";
   void loadNotes();
@@ -185,11 +270,13 @@ async function createNote() {
   editorKey.value = `new-${Date.now()}`;
   await nextTick();
   noteEditor.value?.focusTitle();
+  void playDetailEntrance("editor");
 }
 
 async function closeEditor(): Promise<boolean> {
   const result = noteEditor.value ? await noteEditor.value.flush() : "empty";
   if (result === "error") return false;
+  await playDetailExit("editor");
   editorOpen.value = false;
   if (result === "empty") {
     selectedId.value = null;
@@ -240,8 +327,11 @@ async function mutate(note: NoteRecord, action: "archive" | "unarchive" | "delet
     }
     const restoredTitle = note.title || t('无标题便签');
     showToast(action === "archive" ? t('已归档') : action === "unarchive" ? t('已恢复到展示中') : action === "delete" ? t('已移到最近删除') : note.archivedAtMs ? t('“{title}”已恢复到归档', { title: restoredTitle }) : t('“{title}”已恢复到展示中', { title: restoredTitle }), "success");
-    editorOpen.value = false;
-    if (previewNote.value?.id === note.id) closePreview();
+    if (editorOpen.value) {
+      await playDetailExit("editor");
+      editorOpen.value = false;
+    }
+    if (previewNote.value?.id === note.id) void closePreview();
     await loadNotes();
   } catch {
     showToast(t('操作失败，请刷新后重试'), "error");
@@ -254,7 +344,7 @@ async function permanentlyDelete() {
   try {
     if (isDesktop) await noteService.permanentlyDelete({ id: note.id, expectedRevision: note.revision });
     else demoNotes.value = demoNotes.value.filter((item) => item.id !== note.id);
-    if (previewNote.value?.id === note.id) closePreview();
+    if (previewNote.value?.id === note.id) void closePreview();
     deleteTarget.value = null;
     showToast(t('便签已永久删除'), "success");
     await loadNotes();
@@ -569,7 +659,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     else if (clearTrashConfirm.value) clearTrashConfirm.value = false;
     else if (settingsOpen.value) settingsOpen.value = false;
     else if (editorOpen.value) void closeEditor();
-    else if (previewOpen.value) closePreview();
+    else if (previewOpen.value) void closePreview();
   }
 }
 
@@ -595,6 +685,8 @@ onMounted(async () => {
 onUnmounted(() => {
   animationContext?.revert();
   noteSortable?.destroy();
+  detailTimelines.forEach((timeline) => timeline.kill());
+  detailTimelines.clear();
   unlistenNotesChanged?.();
   window.removeEventListener("keydown", handleGlobalKeydown);
   window.removeEventListener("contextmenu", handleWindowContextMenu);
@@ -704,8 +796,8 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <button v-if="editorOpen && (selected || isNew)" class="note-detail-dismiss" type="button" :aria-label="t('关闭便签详情')" @click="closeEditor"></button>
-    <section v-if="editorOpen && (selected || isNew)" class="note-detail" :aria-label="t('便签详情')">
+    <button v-if="editorOpen && (selected || isNew)" ref="editorDismiss" class="note-detail-dismiss" type="button" :aria-label="t('关闭便签详情')" @click="closeEditor"></button>
+    <section v-if="editorOpen && (selected || isNew)" ref="editorPanel" class="note-detail" :aria-label="t('便签详情')">
       <header class="detail-toolbar">
         <button class="editor-close" type="button" :aria-label="t('关闭便签详情')" @click="closeEditor">×</button>
         <div v-if="selected" class="detail-actions">
@@ -716,8 +808,8 @@ onUnmounted(() => {
       <NoteEditor ref="noteEditor" :key="editorKey" :note="selected" @saved="onEditorSaved" />
     </section>
 
-    <button v-if="previewOpen && previewNote" class="note-detail-dismiss" type="button" :aria-label="t('关闭便签详情')" @click="closePreview"></button>
-    <section v-if="previewOpen && previewNote" class="note-detail" :aria-label="t('便签详情')">
+    <button v-if="previewOpen && previewNote" ref="previewDismiss" class="note-detail-dismiss" type="button" :aria-label="t('关闭便签详情')" @click="closePreview"></button>
+    <section v-if="previewOpen && previewNote" ref="previewPanel" class="note-detail" :aria-label="t('便签详情')">
       <header class="detail-toolbar">
         <button class="editor-close" type="button" :aria-label="t('关闭便签详情')" @click="closePreview">×</button>
         <div class="detail-actions">
