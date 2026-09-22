@@ -667,7 +667,7 @@ async function deleteNote(note: Note) {
     notes.value = notes.value.filter((item) => item.id !== note.id);
     quickSetters.delete(findTab(note.id) as HTMLElement);
     if (activeNoteId.value === note.id) await closePanel();
-    showToast(t('“{title}”已移到废纸篓', { title: note.title }), "success");
+    showToast(t('“{title}”已移到最近删除', { title: note.title }), "success");
     } catch {
       showToast(t('删除失败，便签可能已在其他窗口修改'), "error");
     await loadDockNotes();

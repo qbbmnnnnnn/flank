@@ -277,7 +277,7 @@ async function clearTrash() {
       demoNotes.value = demoNotes.value.filter((note) => !deletedIds.has(note.id));
     }
     clearTrashConfirm.value = false;
-    showToast(t('已清空删除项'), "success");
+    showToast(t('已清空最近删除'), "success");
     await loadNotes();
   } catch {
     clearTrashConfirm.value = false;
@@ -651,7 +651,7 @@ onUnmounted(() => {
           <span>{{ scope === 'active' ? t('把稍纵即逝的想法，变成随时可取用的便签。') : scope === 'archived' ? t('暂时收起，不代表忘记。需要时随时恢复。') : t('删除的便签会保留 30 天，之后自动永久清除。') }}</span>
         </div>
         <button v-if="scope === 'active'" class="new-note-button" type="button" @click="createNote"><Plus aria-hidden="true" />{{ t('新建便签') }}</button>
-        <button v-else-if="scope === 'deleted'" class="clear-trash-button" type="button" @click="clearTrashConfirm = true">{{ t('清空删除项') }}</button>
+        <button v-else-if="scope === 'deleted'" class="clear-trash-button" type="button" @click="clearTrashConfirm = true">{{ t('清空全部') }}</button>
       </header>
 
       <div v-if="scope !== 'deleted'" class="home-toolbar" :class="{ 'archive-toolbar': scope === 'archived' }">
@@ -692,12 +692,12 @@ onUnmounted(() => {
       </div>
 
       <div v-else class="records-scroll" :class="scope">
-        <div class="group-title"><h2>{{ scope === 'archived' ? t('归档记录') : t('待处理') }}</h2><span>{{ notes.length }} ITEMS</span></div>
+        <div class="group-title"><h2>{{ scope === 'archived' ? t('归档记录') : t('删除记录') }}</h2><span>{{ notes.length }} ITEMS</span></div>
         <article v-for="note in notes" :key="note.id" class="record-card" :style="notePaperStyle(note.color)" @contextmenu.prevent="openContextMenu(note, $event)">
           <span class="record-color" aria-hidden="true"></span>
           <div><b>{{ note.title || t('无标题便签') }}</b><p class="card-preview" v-html="cardPreview(note.body)"></p><small v-if="scope === 'archived'">{{ t('归档于') }} {{ formatTime(note.archivedAtMs || note.updatedAtMs) }}　·　{{ noteTag(note) }}</small><small v-else class="days-left">{{ retention(note).toUpperCase() }}</small></div>
           <button class="view-note" type="button" :aria-label="t('查看便签：{title}', { title: note.title || t('无标题便签') })" :title="t('查看')" @click="openPreview(note)">{{ t('查看') }}</button>
-          <button type="button" @click="mutate(note, scope === 'archived' ? 'unarchive' : 'restore')">{{ scope === 'archived' ? t('恢复便签') : t('恢复') }}</button>
+          <button type="button" @click="mutate(note, scope === 'archived' ? 'unarchive' : 'restore')">{{ t('恢复') }}</button>
           <button v-if="scope === 'deleted'" class="delete-forever" type="button" @click="deleteTarget = note">{{ t('永久删除') }}</button>
           <button v-else-if="scope === 'archived'" class="delete-forever" type="button" @click="mutate(note, 'delete')">{{ t('删除') }}</button>
         </article>
@@ -740,7 +740,7 @@ onUnmounted(() => {
 
     <Transition name="modal-fade"><div v-if="settingsOpen" class="settings-modal-backdrop" @click.self="settingsOpen = false"><SettingsView @close="settingsOpen = false" /></div></Transition>
     <div v-if="deleteTarget" class="modal-backdrop" @click.self="deleteTarget = null"><section class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><span class="dialog-icon">!</span><h2 id="delete-title">{{ t('永久删除这张便签？') }}</h2><p>{{ t('“{title}”将立即从此设备移除，此操作无法撤销。', { title: deleteTarget.title || t('无标题便签') }) }}</p><div><button type="button" @click="deleteTarget = null">{{ t('取消') }}</button><button class="confirm-danger" type="button" @click="permanentlyDelete">{{ t('永久删除') }}</button></div></section></div>
-    <div v-if="clearTrashConfirm" class="modal-backdrop" @click.self="clearTrashConfirm = false"><section class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-trash-title"><span class="dialog-icon">!</span><h2 id="clear-trash-title">{{ t('清空所有删除项？') }}</h2><p>{{ t('最近删除中的 {count} 张便签将从此设备永久移除，此操作无法撤销。', { count: notes.length }) }}</p><div><button type="button" :disabled="clearingTrash" @click="clearTrashConfirm = false">{{ t('取消') }}</button><button class="confirm-danger" type="button" :disabled="clearingTrash" @click="clearTrash">{{ clearingTrash ? t('正在清空…') : t('清空删除项') }}</button></div></section></div>
+    <div v-if="clearTrashConfirm" class="modal-backdrop" @click.self="clearTrashConfirm = false"><section class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-trash-title"><span class="dialog-icon">!</span><h2 id="clear-trash-title">{{ t('清空最近删除？') }}</h2><p>{{ t('最近删除中的 {count} 张便签将从此设备永久移除，此操作无法撤销。', { count: notes.length }) }}</p><div><button type="button" :disabled="clearingTrash" @click="clearTrashConfirm = false">{{ t('取消') }}</button><button class="confirm-danger" type="button" :disabled="clearingTrash" @click="clearTrash">{{ clearingTrash ? t('正在清空…') : t('清空全部') }}</button></div></section></div>
 
     <Teleport to="body">
       <div v-if="contextMenu" ref="contextMenuEl" class="note-context-menu" :style="contextMenuStyle" role="menu" :aria-label="t('便签操作')">
