@@ -710,7 +710,7 @@ onUnmounted(() => {
             <ArchiveIcon v-else-if="section.id === 'archived'" />
             <Trash2 v-else />
           </span>
-          <span>{{ section.id === 'active' ? t('全部便签') : t(section.label) }}</span><em>{{ counts[section.id] }}</em>
+          <span>{{ t(section.label) }}</span><em>{{ counts[section.id] }}</em>
         </button>
       </nav>
       <!-- <div class="workspace-block">

@@ -197,7 +197,7 @@
                   "y": 19.5,
                   "name": "Label",
                   "fill": "#10213B",
-                  "content": "全部便签",
+                  "content": "展示中",
                   "fontFamily": "ZCOOL QingKe HuangYou",
                   "fontSize": 17,
                   "fontWeight": "normal"
