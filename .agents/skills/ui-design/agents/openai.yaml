@@ -1,0 +1,10 @@
+interface:
+  display_name: "UI Design (Ardot)"
+  short_description: "Standalone or project-integrated high-craft UI design in Ardot, backed by 8 signature visual style boards (S01-S08), 15 palettes (P01-P15), offline CJK+Latin+Pixel font extraction, pixel-craft/DOTOWN rules, and URL visual+motion replication."
+  default_prompt: "Use $ui-design in standalone or project mode: in Round 1 surface 1 recommended + 2-3 matched visual style preview cards from bundled assets/styles/s01..s08-*.png for instant user selection with zero canvas waste (or inherit existing 00 · Design System baseline on follow-up pages), then complete 00 · Design System + full screens + motion-preview.html in Round 2."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "ardot-design"
+      description: "Read, author, upload thematic images into, import HTML references into, and export tokens/previews from Ardot design files."
+

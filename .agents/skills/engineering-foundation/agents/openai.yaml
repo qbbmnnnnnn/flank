@@ -1,0 +1,4 @@
+interface:
+  display_name: "Engineering Foundation"
+  short_description: "Select stack, build a runnable walking skeleton, audit legacy codebases, and establish technical guardrails."
+  default_prompt: "Use $engineering-foundation to confirm the stack, build a runnable walking skeleton with tests, and initialize AGENTS.md and docs/specs.md."

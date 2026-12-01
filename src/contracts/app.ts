@@ -28,6 +28,8 @@ export interface AppSettings {
   /** User colors added to the new-note color pool. The six built-in colors live in code. */
   customColors: readonly NoteColorOption[];
   automaticUpdates: boolean;
+  /** Global accelerator for "new note" in `Mod+Key` form; empty means the platform default. */
+  newNoteShortcut: string;
 }
 
 export interface AppError {

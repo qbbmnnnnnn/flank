@@ -46,7 +46,31 @@ pub async fn save_settings(
 ) -> Result<AppSettings, AppError> {
     let _guard = state.settings_save_lock.lock().await;
     let previous = state.settings.read().expect("settings lock poisoned").clone();
-    let settings = merge_settings(&previous, settings, patch)?;
+    let mut settings = merge_settings(&previous, settings, patch)?;
+    // Validate and normalise the accelerator before it reaches the OS.
+    if !settings.new_note_shortcut.trim().is_empty() {
+        settings.new_note_shortcut = crate::shortcuts::canonical(&settings.new_note_shortcut)
+            .ok_or_else(|| AppError::validation("Unsupported shortcut"))?;
+    }
+    let shortcut_error = |error: crate::shortcuts::RegistrationError| match error {
+        crate::shortcuts::RegistrationError::Invalid(accelerator) => {
+            AppError::validation(format!("Unsupported shortcut {accelerator}"))
+        }
+        crate::shortcuts::RegistrationError::Unavailable(message) => AppError {
+            code: "shortcut_conflict", message, retryable: true,
+        },
+    };
+    // Only a changed accelerator touches the OS, so an unavailable combo never blocks
+    // unrelated settings. The new combo is registered first: when the OS refuses it, the
+    // previous one keeps working and nothing is saved.
+    let (previous_shortcut, next_shortcut) = (
+        crate::shortcuts::resolve(&previous.new_note_shortcut),
+        crate::shortcuts::resolve(&settings.new_note_shortcut),
+    );
+    let shortcut_changed = previous.new_note_shortcut != settings.new_note_shortcut;
+    if shortcut_changed {
+        crate::shortcuts::replace(&app, &previous_shortcut, &next_shortcut).map_err(shortcut_error)?;
+    }
     let autostart_error = |error: tauri_plugin_autostart::Error| AppError {
         code: "autostart_error", message: error.to_string(), retryable: true,
     };
@@ -62,11 +86,19 @@ pub async fn save_settings(
         if was_enabled != settings.launch_at_login {
             apply_autostart(was_enabled).map_err(autostart_error)?;
         }
+        if shortcut_changed {
+            let restore = crate::shortcuts::replace(
+                &app,
+                &crate::shortcuts::resolve(&settings.new_note_shortcut),
+                &crate::shortcuts::resolve(&previous.new_note_shortcut),
+            );
+            if let Err(restore_error) = restore { eprintln!("Flank: could not restore shortcut: {restore_error:?}"); }
+        }
         return Err(error.into());
     }
     *state.settings.write().expect("settings lock poisoned") = settings.clone();
     let _ = app.emit("settings-updated", &settings);
-    crate::app::update_status_language(&app, &settings.language);
+    crate::app::update_status_menu(&app, &settings);
     if previous.dock_enabled != settings.dock_enabled {
     if let Some(dock) = app.get_webview_window("dock") {
         if settings.dock_enabled {
@@ -103,6 +135,26 @@ fn merge_settings(previous: &AppSettings, settings: Option<AppSettings>, patch: 
         return Err(AppError::validation("Unsupported general setting"));
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub fn new_note_shortcut_registered(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let saved = state.settings.read().map_err(|_| "settings lock poisoned")?.new_note_shortcut.clone();
+    Ok(crate::shortcuts::is_registered(&app, &crate::shortcuts::resolve(&saved)))
+}
+
+/// Ask the OS again for the saved combo, e.g. after it was taken while FLANK started.
+#[tauri::command]
+pub fn register_new_note_shortcut(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    let saved = state.settings.read().expect("settings lock poisoned").new_note_shortcut.clone();
+    crate::shortcuts::register_saved(&app, &saved).map_err(|error| match error {
+        crate::shortcuts::RegistrationError::Invalid(accelerator) => {
+            AppError::validation(format!("Unsupported shortcut {accelerator}"))
+        }
+        crate::shortcuts::RegistrationError::Unavailable(message) => AppError {
+            code: "shortcut_conflict", message, retryable: true,
+        },
+    })
 }
 
 #[tauri::command]
@@ -285,6 +337,7 @@ pub fn show_dock_panel(
     } else {
         monitor_position.x + monitor_size.width as i32 - staged_width as i32
     };
+    enforce_frameless_panel(&panel)?;
     if panel_size.width != staged_width {
         panel
             .set_size(tauri::PhysicalSize::new(staged_width, panel_size.height))
@@ -299,8 +352,8 @@ pub fn show_dock_panel(
             .set_position(target_position)
             .map_err(|error| error.to_string())?;
     }
-    set_panel_dock_passthrough(&panel, &anchor_side, false)?;
     enforce_frameless_panel(&panel)?;
+    set_panel_dock_passthrough(&panel, &anchor_side, false)?;
     if !panel_was_visible {
         panel.show().map_err(|error| error.to_string())?;
     }
@@ -318,6 +371,12 @@ pub fn settle_dock_panel(app: tauri::AppHandle, anchor_side: String) -> Result<(
     let panel = app
         .get_webview_window("dock-panel")
         .ok_or_else(|| "dock panel window is unavailable".to_string())?;
+    // On Windows the webview measures the paper every frame and owns the hit
+    // region through `set_dock_panel_hit_region`; a fixed strip would override
+    // it. Other platforms keep the coarse passthrough.
+    if cfg!(target_os = "windows") {
+        return Ok(());
+    }
     set_panel_dock_passthrough(&panel, &anchor_side, true)
 }
 
@@ -328,6 +387,9 @@ pub fn prepare_dock_panel_animation(app: tauri::AppHandle) -> Result<(), String>
     let panel = app
         .get_webview_window("dock-panel")
         .ok_or_else(|| "dock panel window is unavailable".to_string())?;
+    if cfg!(target_os = "windows") {
+        return Ok(());
+    }
     set_panel_dock_passthrough(&panel, "right", false)
 }
 
@@ -417,6 +479,20 @@ fn raise_window_without_focus(window: &tauri::WebviewWindow) -> Result<(), Strin
 #[cfg(not(target_os = "windows"))]
 fn raise_window_without_focus(_window: &tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn enforce_panel_frameless(panel: &tauri::WebviewWindow) -> Result<(), String> {
+    enforce_frameless_panel(panel)
+}
+
+/// Suppress the DWM-drawn border on a window that otherwise keeps tao's
+/// caption style bits (the Dock). Every `SetWindowRgn` with a repaint asks
+/// Windows to reconsider the non-client frame; a `NONE` border colour leaves
+/// nothing for it to draw.
+#[cfg(target_os = "windows")]
+pub(crate) fn hide_window_border(window: &tauri::WebviewWindow) -> Result<(), String> {
+    hide_native_window_border(window)
 }
 
 #[cfg(target_os = "windows")]
@@ -569,6 +645,9 @@ fn set_panel_dock_passthrough(
         (0, width - clearance)
     };
 
+    // Strip caption styles BEFORE `SetWindowRgn(..., 1)` triggers a synchronous
+    // Win32 repaint, then re-confirm afterwards.
+    enforce_frameless_panel(panel)?;
     unsafe {
         // The panel content is vertically centered, so excluding this unused
         // top strip is invisible to the UI while making it impossible for a

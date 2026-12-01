@@ -7,6 +7,7 @@ import { Minimize2, Plus, Settings } from "lucide-vue-next";
 import type Sortable from "sortablejs";
 import { showNotification as showToast, showNotification as showLocalToast } from "../../services/notificationService";
 import { dockLayout, type DockSize } from "./layout";
+import { observeDockHitRegion, type DockHitRegionController } from "./hitRegion";
 
 import type { AppSettings } from "../../contracts/app";
 import { appService } from "../../services/appService";
@@ -63,6 +64,8 @@ const peekNote = ref<string | null>(null);
 const settingsSelected = ref(false);
 const dockCollapsed = ref(false);
 const dockTransitioning = ref(false);
+/** The launcher was pressed while the collapse was still finishing: expand once it lands. */
+let expandRequested = false;
 const collapsedDragging = ref(false);
 const collapsedLauncher = ref<HTMLButtonElement | null>(null);
 const canScrollUp = ref(false);
@@ -82,10 +85,13 @@ let settingsSelectedTimer: number | undefined;
 let controlsHideTimer: number | undefined;
 let controlsTimeline: gsap.core.Timeline | undefined;
 let noteListObserver: ResizeObserver | undefined;
+/** Owns the Windows window region; refreshed explicitly after entrance animations. */
+let hitRegion: DockHitRegionController | undefined;
 let pendingCloseTimer: number | undefined;
 let unlistenPanelSave: (() => void) | undefined;
 let unlistenPanelDiscarded: (() => void) | undefined;
 let unlistenPanelBlurred: (() => void) | undefined;
+let unlistenPanelFocused: (() => void) | undefined;
 let unlistenPanelRequestClose: (() => void) | undefined;
 let unlistenCreateNote: (() => void) | undefined;
 let unlistenDockHidden: (() => void) | undefined;
@@ -102,6 +108,8 @@ let nativePressedNoteId: string | null = null;
 let nativeClickTimer: number | undefined;
 let lastDomClick = { noteId: "", at: 0 };
 const pendingDiscards = new Map<string, { resolve: () => void; reject: (cause: Error) => void; timer: number }>();
+/** Notes with an archive / delete in flight. A second click on one of them is ignored. */
+const mutatingNotes = new Set<string>();
 
 type DockNativePointerEvent = { phase: "enter" | "move" | "leave" | "down" | "up"; x: number; y: number; primaryPressed: boolean };
 
@@ -112,41 +120,69 @@ const layout = computed(() => dockLayout(displayNotes.value.length, visibleCount
 const listTargetHeight = computed(() => layout.value.listHeight);
 const peekScale = computed(() => layout.value.scale);
 let layoutQueue = Promise.resolve();
+/** True while a resize pass is queued but not started; later requests join it. */
+let resizeQueued = false;
 let unlistenScale: (() => void) | undefined;
 let unlistenSettings: (() => void) | undefined;
 let unlistenNotesChanged: (() => void) | undefined;
 let noteSortable: Sortable | undefined;
+/** Whether Sortable currently exists for the `< 2 notes` rule, so reloads do not rebuild it. */
+let sortableEnabled = false;
+/** Set on unmount: late continuations of reloads and resizes must not touch dead state. */
+let disposed = false;
 let dragEndedAt = 0;
+/** A reorder is being saved; note reloads wait for it instead of flashing the old order. */
+let reorderInFlight = false;
+let reloadPending = false;
 const COLLAPSED_DOCK_SIZE = 40;
 const COLLAPSED_DRAG_THRESHOLD = 4;
 
 async function loadDockNotes() {
   if (!isTauriRuntime()) return;
+  // A reload that starts or lands while a reorder is being saved would show the
+  // old order for a moment. Defer it; the reorder flushes it when it finishes.
+  if (reorderInFlight) {
+    reloadPending = true;
+    return;
+  }
   try {
-    notes.value = await noteService.list({ scope: "active", query: "" });
+    const fresh = await noteService.list({ scope: "active", query: "" });
+    if (reorderInFlight || disposed) {
+      reloadPending = !disposed;
+      return;
+    }
+    notes.value = fresh;
     if (notes.value.length > 0 && activeNoteId.value === GUIDE_NOTE_ID) await closePanel();
     await nextTick();
     setupQuickSetters();
     setupNoteSortable();
     updateScrollEdges();
-    // An empty transparent rail has no visible target that can trigger the
-    // hover animation. Keep its creation controls exposed until a note exists.
-    if (notes.value.length === 0) showControls();
   } catch {
     showLocalToast(t('无法读取本地便签'), "error");
   }
 }
 
 async function applyDockSettings(settings: AppSettings) {
+  const sideChanged = side.value !== settings.dockSide;
   visibleCount.value = settings.dockVisibleCount;
   side.value = settings.dockSide;
   dockSize.value = settings.dockSize;
+  // A collapsed Dock is a 40px window on one screen edge; follow the new edge
+  // now instead of jumping there on the next expand.
+  if (dockCollapsed.value && sideChanged) await placeCollapsedDock();
   await resizeDock();
 }
 
 function resizeDock(force = false) {
   if ((dockCollapsed.value || dockTransitioning.value) && !force) return layoutQueue;
+  // A pass reads the layout when it runs, so one queued pass serves every
+  // request made before it starts: a burst of setting changes resizes once.
+  if (resizeQueued) return layoutQueue;
+  resizeQueued = true;
   layoutQueue = layoutQueue.then(async () => {
+    // Let the rest of this burst of events land first, so one pass serves them all.
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    resizeQueued = false;
     if (!isTauriRuntime()) return;
     const win = await getDockWindow();
     if (!win) return;
@@ -182,15 +218,24 @@ function inward() {
   return side.value === "left" ? 1 : -1;
 }
 
+/**
+ * Make sure every tab has a `quickTo` setter. Incremental: tabs that already
+ * have one keep it, so the autosave-driven rebuilds never restart hover tweens.
+ */
 function setupQuickSetters() {
-  quickSetters.clear();
-  root.value?.querySelectorAll<HTMLElement>(".note-tab").forEach((item) => {
+  // A drag owns the transforms until it ends (`onStart` cleared the setters).
+  if (sorting.value) return;
+  const tabs = [...(root.value?.querySelectorAll<HTMLElement>(".note-tab") ?? [])];
+  const live = new Set<HTMLElement>(tabs);
+  for (const element of [...quickSetters.keys()]) if (!live.has(element)) quickSetters.delete(element);
+  for (const item of tabs) {
+    if (quickSetters.has(item)) continue;
     quickSetters.set(item, {
       x: gsap.quickTo(item, "x", { duration: isReducedMotion() ? 0 : .34, ease: "power3.out" }),
       scaleX: gsap.quickTo(item, "scaleX", { duration: isReducedMotion() ? 0 : .34, ease: "power3.out" }),
       scaleY: gsap.quickTo(item, "scaleY", { duration: isReducedMotion() ? 0 : .34, ease: "power3.out" }),
     });
-  });
+  }
 }
 
 async function getDockWindow() {
@@ -258,12 +303,22 @@ async function openNote(note: Note) {
   await emitToPanel(DOCK_BRIDGE.open, { note, anchorSide: side.value, isNew: false, sameNote: false, isPlaceholder, dockRailWidth: layout.value.railWidth });
 }
 
-async function createNote() {
+async function toggleNewNote() {
   if (isNewNotePending.value) {
     await closePanel();
     return;
   }
+  await createNote();
+}
 
+async function createNote() {
+  if (isNewNotePending.value) {
+    window.clearTimeout(pendingCloseTimer);
+    const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+    const panel = await WebviewWindow.getByLabel("dock-panel");
+    if (panel && !(await panel.isFocused())) await panel.setFocus();
+    return;
+  }
   panelOpen.value = true;
   activeNoteId.value = null;
   isNewNotePending.value = true;
@@ -295,8 +350,13 @@ function onPanelSave(payload: DockPanelSavePayload) {
   const index = notes.value.findIndex((item) => item.id === payload.note.id);
   if (index === -1) notes.value.unshift(payload.note);
   else notes.value[index] = payload.note;
+  const completedPendingNote = payload.isNew && isNewNotePending.value;
   if (payload.isNew) isNewNotePending.value = false;
-  if (panelOpen.value) activeNoteId.value = payload.note.id;
+  // Only the note the panel is still showing may become the active tab: a save
+  // that lands after the user switched elsewhere must not move the highlight.
+  if (panelOpen.value && (activeNoteId.value === payload.note.id || (completedPendingNote && activeNoteId.value === null))) {
+    activeNoteId.value = payload.note.id;
+  }
   nextTick(() => {
     setupQuickSetters();
     setupNoteSortable();
@@ -350,6 +410,12 @@ function onPanelBlurred() {
   if (!panelOpen.value) return;
   window.clearTimeout(pendingCloseTimer);
   pendingCloseTimer = window.setTimeout(() => void closePanel(), 180);
+}
+
+/** Focus came back before the blur grace period ran out (a quick Alt-Tab): keep the panel. */
+function onPanelFocused() {
+  if (!panelOpen.value) return;
+  window.clearTimeout(pendingCloseTimer);
 }
 
 function onPanelRequestClose() {
@@ -439,6 +505,7 @@ function resetRail() {
 }
 
 function beginHover(note: Note) {
+  if (sorting.value) return;
   window.clearTimeout(hoverTimers.get(note.id));
   peekNote.value = note.id;
   const tab = findTab(note.id);
@@ -455,6 +522,7 @@ function beginHover(note: Note) {
 
 function endHover(note: Note) {
   window.clearTimeout(hoverTimers.get(note.id));
+  if (sorting.value) return;
   if (peekNote.value === note.id) peekNote.value = null;
   if (actionNote.value === note.id) actionNote.value = null;
   const tab = findTab(note.id);
@@ -479,7 +547,8 @@ function buildControlsTimeline() {
   gsap.killTweensOf([collapse, collapseAction, controls, ...actions]);
   const duration = isReducedMotion() ? 0 : .42;
   const startAt = isReducedMotion() ? 0 : .08;
-  controlsTimeline = gsap.timeline({ paused: true, defaults: { overwrite: "auto" } })
+  const settled = () => hitRegion?.setControlsAnimating(false);
+  controlsTimeline = gsap.timeline({ paused: true, defaults: { overwrite: "auto" }, onComplete: settled, onReverseComplete: settled })
     .fromTo([collapse, controls], { autoAlpha: 0, x: 18 * -inward() }, { autoAlpha: 1, x: 0, duration: duration * .55, ease: "power2.out" }, 0)
     // Add/settings enter from top to bottom and leave in the reverse direction.
     .fromTo(actions, { autoAlpha: 0, y: -30, scale: .76 }, { autoAlpha: 1, y: 0, scale: 1, duration, stagger: isReducedMotion() ? 0 : .12, ease: "back.out(1.9)" }, startAt)
@@ -491,6 +560,7 @@ function showControls() {
   window.clearTimeout(controlsHideTimer);
   if (controlsVisible.value) return;
   controlsVisible.value = true;
+  if (!isReducedMotion()) hitRegion?.setControlsAnimating(true);
   nextTick(() => {
     if (!controlsTimeline) buildControlsTimeline();
     controlsTimeline?.play();
@@ -499,15 +569,16 @@ function showControls() {
 
 function hideControls(force = false) {
   window.clearTimeout(controlsHideTimer);
-  if (!force && notes.value.length === 0) return;
   controlsVisible.value = false;
   if (force || isReducedMotion()) {
     controlsTimeline?.kill();
     controlsTimeline = undefined;
+    hitRegion?.setControlsAnimating(false);
     const { collapse, collapseAction, controls, actions } = controlElements();
     gsap.set([collapse, collapseAction, controls, ...actions], { autoAlpha: 0 });
     return;
   }
+  hitRegion?.setControlsAnimating(true);
   controlsTimeline?.reverse();
 }
 
@@ -585,12 +656,23 @@ function onNativePointer(point: DockNativePointerEvent) {
 // Note ordering and actions
 // ---------------------------------------------------------------------------
 
+/**
+ * Keep Sortable in step with the list without churning: it is created when the
+ * note count first allows reordering and destroyed when it drops below two.
+ * Reloads and autosaves (which fire on every keystroke) leave it alone, and a
+ * drag in progress is never interrupted; a pending change is applied when it ends.
+ */
 function setupNoteSortable() {
+  if (disposed) return;
+  const list = noteList.value;
+  const wanted = !!list && notes.value.length >= 2;
+  if (sorting.value) return;
+  if (wanted === sortableEnabled) return;
   noteSortable?.destroy();
   noteSortable = undefined;
-  const list = noteList.value;
-  if (!list || notes.value.length < 2) return;
-  noteSortable = createNoteSortable(list, {
+  sortableEnabled = false;
+  if (!wanted) return;
+  noteSortable = createNoteSortable(list!, {
     draggable: ".note-tab:not(.guide)",
     // Quick-action buttons share the paper's right half. Let a short click
     // reach them, but let Sortable claim a delayed move from the same pixels.
@@ -600,7 +682,7 @@ function setupNoteSortable() {
       actionNote.value = null;
       peekNote.value = null;
       hoverTimers.forEach((timer) => window.clearTimeout(timer));
-      const tabs = list.querySelectorAll<HTMLElement>(".note-tab");
+      const tabs = list!.querySelectorAll<HTMLElement>(".note-tab");
       gsap.killTweensOf(tabs);
       gsap.set(tabs, { clearProps: "transform" });
       quickSetters.clear();
@@ -609,8 +691,10 @@ function setupNoteSortable() {
     onCancel() {
       sorting.value = false;
       setupQuickSetters();
+      setupNoteSortable();
     },
   });
+  sortableEnabled = true;
 }
 
 async function reorderDockNotes(oldIndex: number, newIndex: number) {
@@ -620,19 +704,28 @@ async function reorderDockNotes(oldIndex: number, newIndex: number) {
   sorting.value = false;
   if (reordered === previous) {
     setupQuickSetters();
+    setupNoteSortable();
     return;
   }
   notes.value = reordered;
   await nextTick();
   setupQuickSetters();
+  setupNoteSortable();
   updateScrollEdges();
   if (!isTauriRuntime()) return;
+  reorderInFlight = true;
   try {
     await noteService.reorder({ noteIds: reordered.map((note) => note.id) });
   } catch {
     notes.value = previous;
     showToast(t('排序保存失败，已恢复原顺序'), "error");
-    await loadDockNotes();
+    reloadPending = true;
+  } finally {
+    reorderInFlight = false;
+    if (reloadPending) {
+      reloadPending = false;
+      void loadDockNotes();
+    }
   }
 }
 
@@ -646,34 +739,41 @@ function onTabClick(note: Note, event: MouseEvent) {
   void openNote(note);
 }
 
-async function archiveNote(note: Note) {
+/** Archive or delete from the quick actions. Repeated clicks on a note whose
+ *  mutation is still in flight are ignored instead of racing it to a conflict. */
+async function mutateNote(note: Note, kind: "archive" | "delete") {
+  if (mutatingNotes.has(note.id)) return;
+  mutatingNotes.add(note.id);
+  // Pressing a quick action activates the rail window, which blurs the panel.
+  // Like pressing the tab itself, that is not an outside click.
+  window.clearTimeout(pendingCloseTimer);
+  suppressBlurUntil = Date.now() + 260;
   try {
     const current = isTauriRuntime() ? await prepareOpenNoteMutation(note) : note;
-    if (isTauriRuntime()) await noteService.archive({ id: current.id, expectedRevision: current.revision });
+    const input = { id: current.id, expectedRevision: current.revision };
+    if (!isTauriRuntime()) {
+      // Browser preview: nothing to persist.
+    } else if (kind === "archive") await noteService.archive(input);
+    else await noteService.delete(input);
     notes.value = notes.value.filter((item) => item.id !== note.id);
     quickSetters.delete(findTab(note.id) as HTMLElement);
     if (activeNoteId.value === note.id) await closePanel();
-    showToast(t('“{title}”已归档', { title: note.title }), "success");
-    } catch {
-      showToast(t('归档失败，便签可能已在其他窗口修改'), "error");
+    showToast(kind === "archive" ? t('“{title}”已归档', { title: note.title }) : t('“{title}”已移到最近删除', { title: note.title }), "success");
+  } catch {
+    showToast(t(kind === "archive" ? '归档失败，便签可能已在其他窗口修改' : '删除失败，便签可能已在其他窗口修改'), "error");
     await loadDockNotes();
+  } finally {
+    mutatingNotes.delete(note.id);
   }
 }
 
-async function deleteNote(note: Note) {
-  try {
-    const current = isTauriRuntime() ? await prepareOpenNoteMutation(note) : note;
-    if (isTauriRuntime()) await noteService.delete({ id: current.id, expectedRevision: current.revision });
-    notes.value = notes.value.filter((item) => item.id !== note.id);
-    quickSetters.delete(findTab(note.id) as HTMLElement);
-    if (activeNoteId.value === note.id) await closePanel();
-    showToast(t('“{title}”已移到最近删除', { title: note.title }), "success");
-    } catch {
-      showToast(t('删除失败，便签可能已在其他窗口修改'), "error");
-    await loadDockNotes();
-  }
+function archiveNote(note: Note) {
+  return mutateNote(note, "archive");
 }
 
+function deleteNote(note: Note) {
+  return mutateNote(note, "delete");
+}
 // ---------------------------------------------------------------------------
 // Screen-edge centering (kept for the existing Windows behavior)
 // ---------------------------------------------------------------------------
@@ -717,6 +817,7 @@ async function animateVisibility(
 async function collapseDock() {
   if (dockCollapsed.value || dockTransitioning.value) return;
   dockTransitioning.value = true;
+  const releaseRegion = hitRegion?.hold();
   await closePanel();
   hideControls(true);
 
@@ -775,7 +876,29 @@ async function collapseDock() {
     if (rail) gsap.set(rail, { clearProps: "opacity,visibility,transform" });
     console.error("Unable to collapse Dock", error);
   } finally {
+    releaseRegion?.();
     dockTransitioning.value = false;
+    if (expandRequested) {
+      expandRequested = false;
+      void expandDock();
+    }
+  }
+}
+
+/** Move the 40px collapsed window to the current side's screen edge, keeping its height. */
+async function placeCollapsedDock() {
+  const win = await getDockWindow();
+  if (!win) return;
+  try {
+    const [{ monitorFromPoint }, { PhysicalPosition }, position, size] = await Promise.all([
+      import("@tauri-apps/api/window"), import("@tauri-apps/api/dpi"), win.outerPosition(), win.outerSize(),
+    ]);
+    const monitor = await monitorFromPoint(position.x + size.width / 2, position.y + size.height / 2);
+    if (!monitor) return;
+    const x = side.value === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - size.width;
+    await win.setPosition(new PhysicalPosition(x, position.y));
+  } catch (error) {
+    console.error("Unable to move the collapsed Dock", error);
   }
 }
 
@@ -836,8 +959,15 @@ async function restoreExpandedWindow() {
 }
 
 async function expandDock() {
-  if (!dockCollapsed.value || dockTransitioning.value) return;
+  if (!dockCollapsed.value) return;
+  // The launcher is clickable the moment it starts fading in, before the
+  // collapse has let go. Remember the request instead of dropping it.
+  if (dockTransitioning.value) {
+    expandRequested = true;
+    return;
+  }
   dockTransitioning.value = true;
+  const releaseRegion = hitRegion?.hold();
   try {
     if (collapsedLauncher.value) {
       await animateVisibility(collapsedLauncher.value, {
@@ -864,6 +994,7 @@ async function expandDock() {
   } catch (error) {
     console.error("Unable to expand Dock", error);
   } finally {
+    releaseRegion?.();
     dockTransitioning.value = false;
   }
 }
@@ -888,7 +1019,11 @@ async function waitForPrimaryMouseRelease() {
 }
 
 async function onCollapsedPointerDown(event: PointerEvent) {
-  if (event.button !== 0 || dockTransitioning.value || collapsedDragging.value) return;
+  if (event.button !== 0 || collapsedDragging.value) return;
+  if (dockTransitioning.value) {
+    expandRequested = true;
+    return;
+  }
   event.preventDefault();
   const win = await getDockWindow();
   if (!win) {
@@ -948,24 +1083,29 @@ function onRootKeydown(event: KeyboardEvent) {
 }
 
 function onRootPointerDown(event: PointerEvent) {
-  if (!panelOpen.value) return;
   const target = event.target as HTMLElement;
-  if (target.closest(".note-tab") || target.closest('[data-control="add"]')) return;
+  const onNote = target.closest(".note-tab");
+  // Pressing a tab (or its quick actions) activates the rail window, which
+  // blurs the panel. That is not an outside click: never let it close the panel.
+  if (onNote) {
+    window.clearTimeout(pendingCloseTimer);
+    suppressBlurUntil = Date.now() + 260;
+  }
+  if (!panelOpen.value) return;
+  if (onNote || target.closest('[data-control="add"]')) return;
   void closePanel();
 }
 
 watch([listTargetHeight, side, screenHeight, dockSize], () => void resizeDock());
 
-watch(() => notes.value.length, (count) => {
-  void nextTick(() => {
-    updateScrollEdges();
-    if (count === 0) showControls();
-  });
-});
+watch(() => notes.value.length, updateScrollEdges, { flush: "post" });
 
 onMounted(async () => {
   document.documentElement.classList.add("dock-document");
   document.body.classList.add("dock-document");
+  if (root.value && isTauriRuntime() && /Windows NT/i.test(navigator.userAgent)) {
+    hitRegion = observeDockHitRegion(root.value);
+  }
   await updateDisplayMetrics();
   await loadDockNotes();
   try {
@@ -989,8 +1129,16 @@ onMounted(async () => {
     context = gsap.context(() => {
       media = gsap.matchMedia();
       media.add("(prefers-reduced-motion: no-preference)", () => {
-        gsap.from(".dock-rail", { x: 80, autoAlpha: 0, duration: .8, delay: .18, ease: "back.out(1.2)" });
-        gsap.from(".note-tab", { x: 24, autoAlpha: 0, duration: .45, stagger: .045, delay: .38, ease: "power3.out" });
+        // Hold full-window region across the `back.out` entrance overshoot, then
+        // re-measure once both rail and staggered card tweens have settled.
+        const releaseRail = hitRegion?.hold();
+        const releaseTabs = hitRegion?.hold();
+        gsap.from(".dock-rail", { x: 80, autoAlpha: 0, duration: .8, delay: .18, ease: "back.out(1.2)", onComplete: () => releaseRail?.() });
+        gsap.from(".note-tab", { x: 24, autoAlpha: 0, duration: .45, stagger: .045, delay: .38, ease: "power3.out", onComplete: () => releaseTabs?.() });
+        return () => {
+          releaseRail?.();
+          releaseTabs?.();
+        };
       });
     }, root.value);
   }
@@ -998,6 +1146,7 @@ onMounted(async () => {
   unlistenPanelSave = await listenOnWebview<DockPanelSavePayload>(DOCK_BRIDGE.save, onPanelSave);
   unlistenPanelDiscarded = await listenOnWebview<DockPanelDiscardedPayload>(DOCK_BRIDGE.discarded, onPanelDiscarded);
   unlistenPanelBlurred = await listenOnWebview<null>(DOCK_BRIDGE.blurred, onPanelBlurred);
+  unlistenPanelFocused = await listenOnWebview<null>(DOCK_BRIDGE.focused, onPanelFocused);
   unlistenPanelRequestClose = await listenOnWebview<null>(DOCK_BRIDGE.requestClose, onPanelRequestClose);
   unlistenCreateNote = await listenOnWebview<null>(DOCK_BRIDGE.createNote, () => void createNote());
   unlistenDockHidden = await listenOnWebview<null>(DOCK_BRIDGE.hidden, () => void closePanel());
@@ -1018,6 +1167,8 @@ onUnmounted(() => {
   if (railMoveFrame !== undefined) window.cancelAnimationFrame(railMoveFrame);
   pendingRailMove = undefined;
   noteListObserver?.disconnect();
+  hitRegion?.dispose();
+  hitRegion = undefined;
   unlistenPanelSave?.();
   unlistenPanelDiscarded?.();
   pendingDiscards.forEach(({ reject, timer }) => {
@@ -1026,6 +1177,7 @@ onUnmounted(() => {
   });
   pendingDiscards.clear();
   unlistenPanelBlurred?.();
+  unlistenPanelFocused?.();
   unlistenPanelRequestClose?.();
   unlistenCreateNote?.();
   unlistenDockHidden?.();
@@ -1034,7 +1186,11 @@ onUnmounted(() => {
   unlistenScale?.();
   unlistenNotesChanged?.();
   controlsTimeline?.kill();
+  // Late reload / resize continuations check `disposed` and stop here.
+  disposed = true;
   noteSortable?.destroy();
+  noteSortable = undefined;
+  sortableEnabled = false;
   if (root.value) gsap.killTweensOf(root.value.querySelectorAll("*"));
   media?.revert();
   context?.revert();
@@ -1053,7 +1209,7 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="rail-controls"><span class="separator"></span>
-        <button class="adaptive-control" :class="{ selected: isNewNotePending }" data-control="add" type="button" :aria-label="t('新建便签')" :aria-pressed="isNewNotePending ? 'true' : 'false'" @click="createNote"><Plus :size="18" :stroke-width="1.8" /></button>
+        <button class="adaptive-control" :class="{ selected: isNewNotePending }" data-control="add" type="button" :aria-label="t('新建便签')" :aria-pressed="isNewNotePending ? 'true' : 'false'" @click="toggleNewNote"><Plus :size="18" :stroke-width="1.8" /></button>
         <button class="adaptive-control" :class="{ selected: settingsSelected }" data-control="settings" type="button" :aria-label="t('打开设置')" @click="openSettings"><Settings :size="18" :stroke-width="1.8" /></button>
       </div>
     </aside>

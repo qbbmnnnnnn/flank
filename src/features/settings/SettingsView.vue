@@ -16,7 +16,6 @@ import {
 import {
   ArrowLeft,
   ChevronDown,
-  Keyboard,
   PanelRight,
   Pencil,
   Plus,
@@ -34,6 +33,15 @@ import { appService } from "../../services/appService";
 import { openExternalUrl } from "../../services/assetService";
 import { noteFontOptions, noteFontStack } from "../../contracts/fonts";
 import {
+  defaultNewNoteShortcut,
+  recordShortcut,
+  resolveShortcut,
+  shortcutPlatform,
+  shortcutProblem,
+  shortcutTokens,
+  type ShortcutProblem,
+} from "./shortcutRecorder";
+import {
   builtinNoteColors,
   createNoteColorId,
   isBuiltinNoteColor,
@@ -43,13 +51,6 @@ import {
 type SectionId = "general" | "shortcuts" | "dock" | "privacy" | "updates";
 
 const emit = defineEmits<{ close: [] }>();
-
-type Shortcut = {
-  id: string;
-  label: string;
-  description: string;
-  keys: string[];
-};
 
 const app = useAppStore();
 const activeSection = ref<SectionId>("general");
@@ -67,8 +68,6 @@ function handleSettingsKey(event: KeyboardEvent) {
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
 }
-
-const recordingShortcut = ref<string | null>(null);
 
 // ---------------------------------------------------------------------------
 // Select fields
@@ -295,17 +294,8 @@ watch(settings, () => {
   });
 }, { deep: true, flush: "sync" });
 
-const shortcuts = ref<Shortcut[]>([
-  { id: "dock", label: "显示 / 隐藏 Dock", description: "在当前屏幕边缘召出便签栏", keys: ["Ctrl", "Alt", "N"] },
-  { id: "new", label: "新建便签", description: "创建便签并直接进入编辑", keys: ["Ctrl", "Alt", "⇧", "N"] },
-  { id: "capture", label: "Quick Capture", description: "在当前应用上方快速记录", keys: ["Ctrl", "Alt", "Space"] },
-  { id: "all", label: "Active", description: "打开展示中资料库", keys: ["Ctrl", "Alt", "L"] },
-  { id: "archive", label: "Archive", description: "打开已归档便签", keys: ["Ctrl", "Alt", "A"] },
-]);
-
 const sections = [
-  { id: "general", label: "通用", title: "通用设置", eyebrow: "GENERAL", subtitle: "定制 FLANK 的显示方式与启动行为。", caption: "外观与启动", icon: Settings2 },
-  // { id: "shortcuts", label: "快捷键", title: "快捷键", eyebrow: "SHORTCUTS", subtitle: "管理在任意应用中生效的全局操作。", caption: "全局操作", icon: Keyboard },
+  { id: "general", label: "通用", title: "通用设置", eyebrow: "GENERAL", subtitle: "定制 FLANK 的显示方式、启动行为与全局快捷键。", caption: "外观与启动", icon: Settings2 },
   { id: "dock", label: "便签栏", title: "便签栏", eyebrow: "DOCK", subtitle: "调整便签栏的位置、数量，以及新建便签的默认外观。", caption: "位置与外观", icon: PanelRight },
   // { id: "privacy", label: "数据与隐私", title: "数据与隐私", eyebrow: "PRIVACY", subtitle: "管理本地数据、导入、导出与备份。", caption: "本地存储", icon: ShieldCheck },
   { id: "updates", label: "更新", title: "更新", eyebrow: "UPDATES", subtitle: "查看版本信息与更新偏好。", caption: "版本与发布", icon: RefreshCw },
@@ -359,7 +349,7 @@ async function closeSettings() {
 
 function chooseSection(id: SectionId) {
   activeSection.value = id;
-  recordingShortcut.value = null;
+  stopShortcutRecording();
 }
 
 async function openDockWindow() {
@@ -371,24 +361,121 @@ async function openDockWindow() {
   }
 }
 
-function startShortcutRecording(id: string) {
-  recordingShortcut.value = recordingShortcut.value === id ? null : id;
+// ---------------------------------------------------------------------------
+// Global shortcuts
+// ---------------------------------------------------------------------------
+
+const shortcutPlatformName = shortcutPlatform();
+const recordingShortcut = ref(false);
+const shortcutSaving = ref(false);
+/** `null` until the desktop reports; `false` when the OS refused the saved combo. */
+const shortcutRegistered = ref<boolean | null>(null);
+const shortcutFailure = ref("");
+
+const newNoteShortcut = computed(() => resolveShortcut(settings.newNoteShortcut, shortcutPlatformName));
+const newNoteTokens = computed(() => shortcutTokens(newNoteShortcut.value, shortcutPlatformName));
+const newNoteIsDefault = computed(() => !settings.newNoteShortcut.trim());
+
+const SHORTCUT_PROBLEMS: Record<ShortcutProblem, string> = {
+  modifiers: shortcutPlatformName === "macos"
+    ? "快捷键需包含 ⌘、⌥ 或 ⌃，F 键可单独使用"
+    : "快捷键需包含 Ctrl、Alt 或 Win，F 键可单独使用",
+  reserved: shortcutPlatformName === "macos"
+    ? "该组合已被 macOS 保留，请换一个组合"
+    : "该组合已被 Windows 保留，请换一个组合",
+  app: "该组合与 FLANK 内的搜索或编辑快捷键冲突，请换一个组合",
+};
+
+function stopShortcutRecording() {
+  recordingShortcut.value = false;
+}
+
+function toggleShortcutRecording() {
+  if (shortcutSaving.value) return;
+  shortcutFailure.value = "";
+  recordingShortcut.value = !recordingShortcut.value;
   if (recordingShortcut.value) showToast(t('请按下新的快捷键组合'), "info");
 }
 
-function resetShortcuts() {
-  shortcuts.value = [
-    { id: "dock", label: "显示 / 隐藏 Dock", description: "在当前屏幕边缘召出便签栏", keys: ["Ctrl", "Alt", "N"] },
-    { id: "new", label: "新建便签", description: "创建便签并直接进入编辑", keys: ["Ctrl", "Alt", "⇧", "N"] },
-    { id: "capture", label: "Quick Capture", description: "在当前应用上方快速记录", keys: ["Ctrl", "Alt", "Space"] },
-    { id: "all", label: "Active", description: "打开展示中资料库", keys: ["Ctrl", "Alt", "L"] },
-    { id: "archive", label: "Archive", description: "打开已归档便签", keys: ["Ctrl", "Alt", "A"] },
-  ];
-  showToast(t('已恢复 Windows 默认快捷键'), "success");
+async function onShortcutKeydown(event: KeyboardEvent) {
+  if (!recordingShortcut.value) return;
+  // Escape cancels the recording instead of closing Settings; Tab stays on the recorder.
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    stopShortcutRecording();
+    return;
+  }
+  const recorded = recordShortcut(event, shortcutPlatformName);
+  if (recorded.kind === "waiting") return;
+  stopShortcutRecording();
+  if (recorded.kind === "unsupported") {
+    shortcutFailure.value = t('不支持该按键，请换一个组合');
+    return;
+  }
+  const problem = shortcutProblem(recorded.accelerator, shortcutPlatformName);
+  if (problem) {
+    shortcutFailure.value = t(SHORTCUT_PROBLEMS[problem]);
+    return;
+  }
+  await saveShortcut(recorded.accelerator);
+}
+
+async function saveShortcut(accelerator: string) {
+  // The platform default is stored empty so it follows the OS the app runs on.
+  const saved = accelerator === defaultNewNoteShortcut(shortcutPlatformName) ? "" : accelerator;
+  shortcutFailure.value = "";
+  if (saved === settings.newNoteShortcut) {
+    // Re-recording the current combo asks the OS for it again (it may have been taken at startup).
+    if (shortcutRegistered.value === false) await retryShortcut();
+    return;
+  }
+  shortcutSaving.value = true;
+  try {
+    await saveSettingsPatch({ newNoteShortcut: saved });
+  } catch (cause) {
+    // The native layer refuses the change before saving, so the previous shortcut stays active.
+    reportShortcutFailure(cause);
+  } finally {
+    shortcutSaving.value = false;
+    await refreshShortcutStatus();
+  }
+}
+
+async function retryShortcut() {
+  shortcutSaving.value = true;
+  try {
+    await appService.registerNewNoteShortcut();
+  } catch (cause) {
+    reportShortcutFailure(cause);
+  } finally {
+    shortcutSaving.value = false;
+    await refreshShortcutStatus();
+  }
+}
+
+function reportShortcutFailure(cause: unknown) {
+  const code = (cause as { code?: unknown } | null)?.code;
+  shortcutFailure.value = t(code === "shortcut_conflict"
+    ? '快捷键已被系统或其他应用占用，已保留原快捷键'
+    : code === "validation_error" ? '不支持该快捷键组合，已保留原快捷键' : '快捷键保存失败，已保留原快捷键');
+  showToast(shortcutFailure.value, "error");
+}
+
+async function resetShortcut() {
+  await saveShortcut(defaultNewNoteShortcut(shortcutPlatformName));
+}
+
+async function refreshShortcutStatus() {
+  try {
+    shortcutRegistered.value = desktop ? await appService.newNoteShortcutRegistered() : null;
+  } catch {
+    shortcutRegistered.value = null;
+  }
 }
 
 onMounted(async () => {
-  await Promise.all([app.initialize(), loadSettings(), updateDockRecommendation()]);
+  await Promise.all([app.initialize(), loadSettings(), updateDockRecommendation(), refreshShortcutStatus()]);
   // The Rust-side checker may have announced an update before this page mounted.
   if (availableVersion.value) updateState.value = "available";
   consumeManualUpdateCheckRequest();
@@ -480,22 +567,24 @@ onUnmounted(() => {
             </div>
           </section>
 
-
-        </div>
-
-        <!-- <div v-else-if="activeSection === 'shortcuts'" class="settings-page">
-          <div class="page-intro"><p>{{ t('快捷键在任意应用中生效。点击组合键后，直接按下新的按键组合。') }}</p><button class="text-button" type="button" @click="resetShortcuts">{{ t('恢复默认值') }}</button></div>
-          <section class="settings-group shortcuts-card">
-            <div v-for="shortcut in shortcuts" :key="shortcut.id" class="shortcut-row">
-              <div class="setting-copy"><b>{{ t(shortcut.label) }}</b><span>{{ t(shortcut.description) }}</span></div>
-              <button class="key-recorder" :class="{ recording: recordingShortcut === shortcut.id }" type="button" @click="startShortcutRecording(shortcut.id)">
-                <template v-if="recordingShortcut === shortcut.id"><span class="recording-dot"></span>{{ t('请按快捷键') }}</template>
-                <template v-else><kbd v-for="key in shortcut.keys" :key="key">{{ key }}</kbd></template>
-              </button>
+          <section class="settings-group" data-testid="shortcut-settings">
+            <div class="group-heading"><div><h2>{{ t('快捷键') }}</h2><p>{{ t('全局快捷键在任意应用中生效；点击组合键后按下新的按键，Esc 取消录制。') }}</p></div></div>
+            <div class="shortcut-row">
+              <div class="setting-copy">
+                <b>{{ t('新建便签') }}</b>
+                <span>{{ t('按下后立即弹出新建便签窗口并进入编辑') }}</span>
+                <em v-if="shortcutFailure || shortcutRegistered === false" class="setting-warning" data-testid="shortcut-status" role="alert">{{ shortcutFailure || t('当前快捷键未能生效，可能已被其他应用占用；请重新设置或恢复默认。') }}</em>
+              </div>
+              <div class="shortcut-actions">
+                <button class="key-recorder" :class="{ recording: recordingShortcut }" type="button" data-testid="shortcut-recorder" :aria-label="t('新建便签快捷键')" :aria-pressed="recordingShortcut ? 'true' : 'false'" :disabled="shortcutSaving" @click="toggleShortcutRecording" @keydown="onShortcutKeydown" @blur="stopShortcutRecording">
+                  <template v-if="recordingShortcut"><span class="recording-dot"></span>{{ t('请按快捷键') }}</template>
+                  <template v-else><kbd v-for="token in newNoteTokens" :key="token">{{ token }}</kbd></template>
+                </button>
+                <button class="text-button" type="button" data-testid="shortcut-reset" :disabled="newNoteIsDefault || shortcutSaving" @click="resetShortcut">{{ t('恢复默认') }}</button>
+              </div>
             </div>
           </section>
-          <div class="notice"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><p><b>{{ t('冲突会被即时拦截') }}</b><span>{{ t('若系统或其他应用已占用组合键，Flank 会保留原快捷键并说明原因。') }}</span></p></div>
-        </div> -->
+        </div>
 
         <div v-else-if="activeSection === 'dock'" class="settings-page dock-page">
           <section class="dock-preview-card">
@@ -614,6 +703,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.shortcut-actions { display: flex; align-items: center; gap: 10px; }
+.key-recorder:disabled { opacity: .6; cursor: default; }
+.text-button:disabled { opacity: .45; cursor: default; }
 .font-picker { display: grid; gap: 8px; }
 /* Renders in the selected face so a pick is confirmed without leaving the row. */
 .font-sample { margin: 0; color: var(--muted, #9a959e); font-size: 16px; line-height: 1.3; text-align: center; white-space: nowrap; }

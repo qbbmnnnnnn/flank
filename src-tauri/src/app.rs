@@ -9,7 +9,7 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_updater::UpdaterExt;
 
-use crate::infrastructure::sqlite::{Database, DatabaseError};
+use crate::{infrastructure::sqlite::{Database, DatabaseError}, shortcuts};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,8 @@ pub struct AppSettings {
     /// User colors added to the new-note color pool; the six built-in colors live in the UI.
     pub custom_colors: Vec<CustomColor>,
     pub automatic_updates: bool,
+    /// Global accelerator for "new note" in `Mod+Key` form; empty means the platform default.
+    pub new_note_shortcut: String,
 }
 
 impl Default for AppSettings {
@@ -68,6 +70,7 @@ impl Default for AppSettings {
             default_color: "random".into(),
             custom_colors: Vec::new(),
             automatic_updates: true,
+            new_note_shortcut: String::new(),
         }
     }
 }
@@ -104,35 +107,52 @@ fn toggle_dock(app: &tauri::AppHandle) {
     }
 }
 
-fn create_note_from_status_entry(app: &tauri::AppHandle) {
-    if let Some(dock) = app.get_webview_window("dock") {
-        let _ = dock.show();
-        let _ = app.emit_to("dock", "dock:create-note", ());
+pub fn request_new_note(app: &tauri::AppHandle) {
+    if let Err(error) = app.emit_to("dock", "dock:create-note", ()) {
+        eprintln!("Flank: could not open new note: {error}");
     }
 }
 
-fn status_menu(app: &tauri::AppHandle, language: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn create_note_from_status_entry(app: &tauri::AppHandle) {
+    if let Some(dock) = app.get_webview_window("dock") {
+        let _ = dock.show();
+        request_new_note(app);
+    }
+}
+
+fn status_menu(app: &tauri::AppHandle, settings: &AppSettings) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let language = settings.language.as_str();
     let labels = match language {
         "en-US" => ["Open main window", "Show / hide Dock", "New note", "Check for updates", "Quit FLANK"],
         _ => ["打开主窗口", "显示 / 隐藏便签栏", "新建便签", "检查更新", "退出 FLANK"],
     };
     let open = MenuItemBuilder::with_id("open-main", labels[0]).build(app)?;
     let dock = MenuItemBuilder::with_id("toggle-dock", labels[1]).build(app)?;
-    let new_note = MenuItemBuilder::with_id("new-note", labels[2]).build(app)?;
+    // The menu stays the fallback when the OS refused the configured combo.
+    let accelerator = shortcuts::resolve(&settings.new_note_shortcut);
+    let shortcut_hint = if shortcuts::is_registered(app, &accelerator) {
+        shortcuts::display(&accelerator)
+    } else if language == "en-US" {
+        "shortcut unavailable".to_string()
+    } else {
+        "快捷键不可用".to_string()
+    };
+    let new_note = MenuItemBuilder::with_id("new-note", format!("{} ({shortcut_hint})", labels[2])).build(app)?;
     let check_updates = MenuItemBuilder::with_id("check-updates", labels[3]).build(app)?;
     let quit = MenuItemBuilder::with_id("quit", labels[4]).build(app)?;
     MenuBuilder::new(app).items(&[&open, &dock, &new_note, &check_updates, &quit]).build()
 }
 
-pub fn update_status_language(app: &tauri::AppHandle, language: &str) {
-    if let (Some(tray), Ok(menu)) = (app.tray_by_id("flank-status"), status_menu(app, language)) {
+/// Rebuild the tray menu after the language or the new-note shortcut changed.
+pub fn update_status_menu(app: &tauri::AppHandle, settings: &AppSettings) {
+    if let (Some(tray), Ok(menu)) = (app.tray_by_id("flank-status"), status_menu(app, settings)) {
         let _ = tray.set_menu(Some(menu));
     }
 }
 
 fn install_status_entry(app: &mut tauri::App) -> tauri::Result<()> {
-    let language = app.state::<AppState>().settings.read().expect("settings lock poisoned").language.clone();
-    let menu = status_menu(app.handle(), &language)?;
+    let settings = app.state::<AppState>().settings.read().expect("settings lock poisoned").clone();
+    let menu = status_menu(app.handle(), &settings)?;
 
     let mut tray = TrayIconBuilder::with_id("flank-status")
         .menu(&menu)
@@ -246,6 +266,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -276,6 +297,9 @@ pub fn run() {
                 settings: RwLock::new(settings.clone()),
                 settings_save_lock: tauri::async_runtime::Mutex::new(()),
             });
+            if let Err(error) = shortcuts::register_saved(app.handle(), &settings.new_note_shortcut) {
+                eprintln!("Flank: new-note shortcut unavailable: {error:?}");
+            }
             install_status_entry(app)?;
             // Reapply the persisted login preference, independently of opening Settings.
             let autostart = if settings.launch_at_login { app.autolaunch().enable() } else { app.autolaunch().disable() };
@@ -352,8 +376,14 @@ pub fn run() {
             crate::commands::system::close_main_window,
             crate::commands::system::save_settings,
             crate::commands::system::show_main_window,
+            crate::commands::system::new_note_shortcut_registered,
+            crate::commands::system::register_new_note_shortcut,
             crate::commands::system::toggle_dock_window,
             crate::commands::system::resize_and_snap_dock,
+            #[cfg(target_os = "windows")]
+            crate::commands::dock_region::set_dock_hit_region,
+            #[cfg(target_os = "windows")]
+            crate::commands::dock_region::set_dock_panel_hit_region,
             crate::commands::system::sample_screen_luminance,
             crate::commands::system::is_primary_mouse_button_pressed,
             crate::commands::system::show_dock_panel,

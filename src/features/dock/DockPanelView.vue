@@ -5,6 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { savedSettings } from "../../services/settingsService";
 import { failureReason } from "../../services/notificationService";
 import { guideCopy } from './guide';
+import { observePanelHitRegion, type PanelHitRegionController } from "./panelHitRegion";
 import { gsap } from "gsap";
 import { Bold, Code2, Heading2, ImagePlus, Italic, Link2, List, ListChecks } from "lucide-vue-next";
 import MarkdownEditor from '../../components/MarkdownEditor.vue';
@@ -73,8 +74,61 @@ let unlistenFocus: (() => void) | undefined;
 let unlistenNotesChanged: (() => void) | undefined;
 let unlistenRailResize: (() => void) | undefined;
 let unlistenDiscard: (() => void) | undefined;
+let hitRegion: PanelHitRegionController = { hold: () => () => {}, run: (animation) => Promise.resolve(animation), dispose() {} };
 let saveQueue: Promise<Note | null> = Promise.resolve(null);
 let editorGeneration = 0;
+/** Serialises preview-side mutations (task toggles) so each one sees the previous revision. */
+let previewQueue: Promise<void> = Promise.resolve();
+
+/** Bumped by every open / close the rail asks for. A handler resuming from an
+ *  `await` after a newer request arrived must stop: the state it was about to
+ *  write no longer describes what the user wants. Without this, a close that
+ *  finishes after a quick re-open wipes the freshly opened note. */
+let requestSeq = 0;
+const isCurrent = (seq: number) => seq === requestSeq;
+
+/** Animations in flight with the promise each one owes its caller. A killed GSAP
+ *  tween never settles its own promise, which used to strand `await`s and leak
+ *  the hit region's "animating" count. */
+const motion = new Set<{ animation: gsap.core.Animation; finish: () => void }>();
+
+function runMotion(animation: gsap.core.Animation): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const entry = { animation, finish: resolve };
+    motion.add(entry);
+    animation.eventCallback("onComplete", () => {
+      motion.delete(entry);
+      resolve();
+    });
+  });
+}
+
+/** Finish every animation in flight at once so its caller resumes and gives up. */
+function stopPanelMotion() {
+  panelAnimation = undefined;
+  for (const entry of motion) {
+    // Jump to the end rather than freeze mid-flight: an interrupted entrance must
+    // not leave the paper parked half off-screen.
+    entry.animation.progress(1);
+    entry.finish();
+  }
+  motion.clear();
+  const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+  if (panel) gsap.killTweensOf(panel);
+}
+
+/** True once an exit animation has hidden the paper (it is already off-screen). */
+function paperIsHidden(panel: HTMLElement) {
+  const style = getComputedStyle(panel);
+  return style.visibility === "hidden" || style.opacity === "0";
+}
+
+/** Show the paper where it already is: an exit interrupted by a re-open must not
+ *  leave it hidden, and no entrance follows to clear that up. */
+function revealPanel(panel: HTMLElement | null | undefined) {
+  if (panel) gsap.set(panel, { clearProps: "transform,opacity,visibility" });
+  void settlePanelWindow();
+}
 
 const previewLines = computed<PreviewLine[]>(() => parseMarkdown(activeNote.value?.body ?? ""));
 /** Paper plus the ink contrast decided from the rendered paper color. */
@@ -134,11 +188,10 @@ async function preparePanelAnimation() {
 // ---------------------------------------------------------------------------
 
 function playPanelEntrance(panel: HTMLElement) {
-  panelAnimation?.kill();
-  gsap.killTweensOf(panel);
+  // Any exit still running belongs to a superseded request.
+  gsap.set(panel, { clearProps: "transform,opacity,visibility" });
 
   if (isReducedMotion()) {
-    gsap.set(panel, { clearProps: "transform,opacity,visibility" });
     void settlePanelWindow();
     return;
   }
@@ -148,13 +201,16 @@ function playPanelEntrance(panel: HTMLElement) {
   gsap.set(panel, {
     x: offscreenX,
     rotation: -9 * direction,
-    autoAlpha: 0,
+    // Keep the title focusable while the paper fades in after a global shortcut.
+    opacity: 0,
     ...(macOS ? { force3D: true } : {}),
     transformOrigin: side.value === "left" ? "left 42%" : "right 42%",
   });
-  panelAnimation = gsap.timeline({ defaults: { overwrite: "auto" } })
-    .set(panel, { autoAlpha: 1 })
+  // The native hit region is widened for the whole tween; chasing it per frame
+  // lags behind the card and clips the animation (see panelHitRegion.ts).
+  const entrance = gsap.timeline({ defaults: { overwrite: "auto" } })
     .to(panel, {
+      opacity: 1,
       x: 12 * direction,
       rotation: 2.2 * direction,
       duration: .56,
@@ -166,30 +222,29 @@ function playPanelEntrance(panel: HTMLElement) {
       duration: .3,
       ease: "back.out(1.7)",
       clearProps: "transform,opacity,visibility",
-      onComplete: () => void settlePanelWindow(),
     });
+  panelAnimation = entrance;
+  void hitRegion.run(runMotion(entrance)).finally(() => void settlePanelWindow());
 }
 
+/** Slide the current paper out. Resolves at once if an exit already hid it. */
 async function animateOutCurrent() {
   const panel = root.value?.querySelector<HTMLElement>(".note-panel");
-  if (!panel || isReducedMotion()) return;
-  panelAnimation?.kill();
-  panelAnimation = undefined;
-  gsap.killTweensOf(panel);
+  if (!panel || isReducedMotion() || paperIsHidden(panel)) return;
   const direction = inward();
   const offscreenX = -(panel.offsetWidth + 128) * direction;
-  await gsap.timeline({ defaults: { overwrite: "auto" } })
+  const exit = gsap.timeline({ defaults: { overwrite: "auto" } })
     .to(panel, { x: 10 * direction, rotation: -1.5 * direction, duration: .1, ease: "power1.out" })
     .to(panel, { x: offscreenX, rotation: 8 * direction, autoAlpha: 0, duration: .28, ease: "power3.in" });
+  await hitRegion.run(runMotion(exit));
 }
 
+/** Fade the paper out before the rail hides the native window. */
 async function playPanelExit() {
   const panel = root.value?.querySelector<HTMLElement>(".note-panel");
-  if (!panel || isReducedMotion()) return;
-  panelAnimation?.kill();
-  panelAnimation = undefined;
-  gsap.killTweensOf(panel);
-  await gsap.to(panel, { autoAlpha: 0, x: 42 * -inward(), rotation: 2.5 * -inward(), duration: .2, ease: "power2.in" });
+  if (!panel || isReducedMotion() || paperIsHidden(panel)) return;
+  const exit = gsap.to(panel, { autoAlpha: 0, x: 42 * -inward(), rotation: 2.5 * -inward(), duration: .2, ease: "power2.in" });
+  await hitRegion.run(runMotion(exit));
 }
 
 // ---------------------------------------------------------------------------
@@ -197,16 +252,20 @@ async function playPanelExit() {
 // ---------------------------------------------------------------------------
 
 async function handleOpen(payload: DockPanelOpenPayload) {
+  const seq = ++requestSeq;
+  const stale = () => !isCurrent(seq);
   side.value = payload.anchorSide;
   railWidth.value = payload.dockRailWidth;
   edgeStaged.value = true;
   const wasClosed = !open.value;
+  // A newer request supersedes whatever animation the previous one started.
+  stopPanelMotion();
 
   if (payload.isNew) {
     isPlaceholder.value = false;
     if (mode.value === "edit") {
       await flushSave();
-      if (saveState.value === "error") return;
+      if (stale() || saveState.value === "error") return;
     }
     activeNote.value = null;
     draftTarget.value = null;
@@ -216,13 +275,19 @@ async function handleOpen(payload: DockPanelOpenPayload) {
     editorSession.value++;
     draftColor.value = pickRandomNoteColor(savedSettings.value);
     setSaveState("idle");
-    mode.value = "edit";
-    open.value = true;
-    await nextTick();
-    root.value?.querySelector<HTMLInputElement>(".editor-title")?.focus();
-    const panel = root.value?.querySelector<HTMLElement>(".note-panel");
-    if (panel && wasClosed) playPanelEntrance(panel);
-    else void settlePanelWindow();
+    const holdRegion = wasClosed && !isReducedMotion() ? hitRegion.hold() : undefined;
+    try {
+      mode.value = "edit";
+      open.value = true;
+      await nextTick();
+      if (stale()) return;
+      root.value?.querySelector<HTMLInputElement>(".editor-title")?.focus();
+      const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+      if (panel && wasClosed) playPanelEntrance(panel);
+      else revealPanel(panel);
+    } finally {
+      holdRegion?.();
+    }
     return;
   }
 
@@ -230,12 +295,12 @@ async function handleOpen(payload: DockPanelOpenPayload) {
   if (!note) return;
 
   if (payload.sameNote) {
-    void settlePanelWindow();
+    revealPanel(root.value?.querySelector<HTMLElement>(".note-panel"));
     if (payload.isPlaceholder) return;
     if (mode.value === "preview" && activeNote.value?.id === note.id) {
       editNote();
     } else if (mode.value === "edit" && activeNote.value?.id === note.id) {
-      await finishEditing();
+      await finishEditing(stale);
     } else {
       open.value = true;
       mode.value = "preview";
@@ -247,31 +312,45 @@ async function handleOpen(payload: DockPanelOpenPayload) {
   const isSwitch = open.value && activeNote.value !== null && activeNote.value.id !== note.id;
   if (mode.value === "edit") {
     await flushSave();
-    if (saveState.value === "error") return;
+    if (stale() || saveState.value === "error") return;
   }
 
-  if (isSwitch) await animateOutCurrent();
+  const holdRegion = (wasClosed || isSwitch) && !isReducedMotion() ? hitRegion.hold() : undefined;
+  try {
+    if (isSwitch) {
+      await animateOutCurrent();
+      if (stale()) return;
+    }
 
-  activeNote.value = note;
-  draftTarget.value = null;
-  isNew.value = false;
-  isPlaceholder.value = Boolean(payload.isPlaceholder);
-  mode.value = "preview";
-  open.value = true;
-  await nextTick();
-  const panel = root.value?.querySelector<HTMLElement>(".note-panel");
-  if (panel && (wasClosed || isSwitch)) playPanelEntrance(panel);
-  else void settlePanelWindow();
+    activeNote.value = note;
+    draftTarget.value = null;
+    isNew.value = false;
+    isPlaceholder.value = Boolean(payload.isPlaceholder);
+    mode.value = "preview";
+    open.value = true;
+    await nextTick();
+    if (stale()) return;
+    const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+    if (panel && (wasClosed || isSwitch)) playPanelEntrance(panel);
+    else revealPanel(panel);
+  } finally {
+    holdRegion?.();
+  }
 }
 
 async function handleClose() {
+  const seq = ++requestSeq;
+  const stale = () => !isCurrent(seq);
+  stopPanelMotion();
   if (!open.value) return;
   if (mode.value === "edit") {
     await flushSave();
-    if (saveState.value === "error") return;
+    if (stale() || saveState.value === "error") return;
   }
   await preparePanelAnimation();
+  if (stale()) return;
   await playPanelExit();
+  if (stale()) return;
   open.value = false;
   edgeStaged.value = false;
   mode.value = "closed";
@@ -351,6 +430,7 @@ function flushSave(): Promise<Note | null> {
 function discardEditorState() {
   editorGeneration += 1;
   window.clearTimeout(saveTimer);
+  stopPanelMotion();
   open.value = false;
   edgeStaged.value = false;
   mode.value = "closed";
@@ -386,9 +466,9 @@ function editNote() {
   nextTick(() => editorBody.value?.focusStart());
 }
 
-async function finishEditing() {
+async function finishEditing(isStale: () => boolean = () => false) {
   const saved = await flushSave();
-  if (saveState.value === "error") return;
+  if (isStale() || saveState.value === "error") return;
   if (!saved) {
     mode.value = "closed";
     open.value = false;
@@ -400,8 +480,12 @@ async function finishEditing() {
   isNew.value = false;
   mode.value = "preview";
   await nextTick();
+  if (isStale()) return;
   const panel = root.value?.querySelector<HTMLElement>(".note-panel");
-  if (panel) gsap.fromTo(panel, { autoAlpha: .7, scale: .96 }, { autoAlpha: 1, scale: 1, duration: isReducedMotion() ? 0 : .24, ease: "power2.out" });
+  if (panel) {
+    const pop = gsap.fromTo(panel, { autoAlpha: .7, scale: .96 }, { autoAlpha: 1, scale: 1, duration: isReducedMotion() ? 0 : .24, ease: "power2.out", clearProps: "transform,opacity,visibility" });
+    void hitRegion.run(runMotion(pop));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -486,25 +570,33 @@ async function onPreviewClick(event: MouseEvent) {
   await openExternalUrl(link.href);
 }
 
-async function toggleTask(index: number) {
-  if (!activeNote.value || isPlaceholder.value) return;
-  const lines = activeNote.value.body.split("\n");
-  if (/^\s*☐/.test(lines[index])) lines[index] = lines[index].replace("☐", "☑");
-  else if (/^\s*☑/.test(lines[index])) lines[index] = lines[index].replace("☑", "☐");
-  else if (/^\s*-\s*\[\s\]/.test(lines[index])) lines[index] = lines[index].replace(/\[\s\]/, "[x]");
-  else lines[index] = lines[index].replace(/\[[xX]\]/, "[ ]");
-  const current = activeNote.value;
-  const body = lines.join("\n");
-  try {
-    const saved = isTauriRuntime()
-      ? await noteService.update({ id: current.id, title: current.title, body, color: current.color, textDirection: current.textDirection, expectedRevision: current.revision })
-      : { ...current, body, updatedAtMs: Date.now(), revision: current.revision + 1 };
-    activeNote.value = saved;
-    await emitToDock(DOCK_BRIDGE.save, { note: saved, isNew: false });
-  } catch (cause) {
-    console.error("Flank: toggling the task failed", { color: current.color, cause });
-    setSaveState("error", cause);
-  }
+/**
+ * Toggle one task line. Clicks are serialised: each run re-reads the note as the
+ * previous save left it, so rapid clicks chain revisions instead of colliding
+ * on a stale `expectedRevision`.
+ */
+function toggleTask(index: number) {
+  previewQueue = previewQueue.then(async () => {
+    const current = activeNote.value;
+    if (!current || isPlaceholder.value || mode.value === "edit") return;
+    const lines = current.body.split("\n");
+    if (/^\s*☐/.test(lines[index])) lines[index] = lines[index].replace("☐", "☑");
+    else if (/^\s*☑/.test(lines[index])) lines[index] = lines[index].replace("☑", "☐");
+    else if (/^\s*-\s*\[\s\]/.test(lines[index])) lines[index] = lines[index].replace(/\[\s\]/, "[x]");
+    else lines[index] = lines[index].replace(/\[[xX]\]/, "[ ]");
+    const body = lines.join("\n");
+    try {
+      const saved = isTauriRuntime()
+        ? await noteService.update({ id: current.id, title: current.title, body, color: current.color, textDirection: current.textDirection, expectedRevision: current.revision })
+        : { ...current, body, updatedAtMs: Date.now(), revision: current.revision + 1 };
+      // The user may have switched notes while the write was in flight.
+      if (activeNote.value?.id === saved.id) activeNote.value = saved;
+      await emitToDock(DOCK_BRIDGE.save, { note: saved, isNew: false });
+    } catch (cause) {
+      console.error("Flank: toggling the task failed", { color: current.color, cause });
+      setSaveState("error", cause);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +606,9 @@ async function toggleTask(index: number) {
 onMounted(async () => {
   document.documentElement.classList.add("dock-document");
   document.body.classList.add("dock-document");
+  if (root.value && isTauriRuntime() && /Windows NT/i.test(navigator.userAgent)) {
+    hitRegion = observePanelHitRegion(root.value);
+  }
 
   unlistenOpen = await listenOnWebview<DockPanelOpenPayload>(DOCK_BRIDGE.open, (payload) => void handleOpen(payload));
   unlistenClose = await listenOnWebview<null>(DOCK_BRIDGE.close, () => void handleClose());
@@ -536,7 +631,10 @@ onMounted(async () => {
       // Opening the native image picker temporarily blurs its owner window.
       // It is not an outside click: keep the editor mounted so the selected
       // asset can be inserted into the original CodeMirror selection.
-      if (!focused && open.value && !imageDialogOpen) void emitToDock(DOCK_BRIDGE.blurred, null);
+      if (!open.value || imageDialogOpen) return;
+      // Regaining focus cancels the close the rail schedules after a blur, so
+      // a quick Alt-Tab away and back never dismisses the panel.
+      void emitToDock(focused ? DOCK_BRIDGE.focused : DOCK_BRIDGE.blurred, null);
     });
   } catch {
     // Browser preview has no native panel window.
@@ -554,8 +652,9 @@ onUnmounted(() => {
   unlistenNotesChanged?.();
   unlistenRailResize?.();
   unlistenDiscard?.();
+  hitRegion.dispose();
   window.removeEventListener("keydown", onWindowKeydown);
-  panelAnimation?.kill();
+  stopPanelMotion();
   if (root.value) gsap.killTweensOf(root.value.querySelectorAll("*"));
 });
 </script>

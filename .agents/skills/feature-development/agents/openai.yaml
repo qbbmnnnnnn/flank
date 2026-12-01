@@ -1,0 +1,4 @@
+interface:
+  display_name: "Feature Development"
+  short_description: "Implement vertical slices end-to-end across data, API, UI, and tests, plus 3-step UI restyles."
+  default_prompt: "Use $feature-development to implement the active slice in .devflow/STATE.md end to end, verify acceptance criteria, and sync PROGRESS.md."

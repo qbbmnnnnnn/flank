@@ -12,6 +12,7 @@ export const defaultSettings: AppSettings = {
   dockSize: "medium", hoverAnimation: true, actionDelay: 1, fullscreenBehavior: "hide",
   displayPreference: "cursor", font: DEFAULT_NOTE_FONT, fontSize: 16, textDirection: "automatic",
   markdown: true, defaultColor: "random", customColors: [], automaticUpdates: true,
+  newNoteShortcut: "",
 };
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
@@ -45,5 +46,6 @@ export function normalizeSettings(value: Partial<AppSettings>): AppSettings {
     font: isNoteFontId(value.font) ? value.font! : DEFAULT_NOTE_FONT,
     fontSize: Math.min(22, Math.max(13, Math.round(Number(value.fontSize) || defaultSettings.fontSize))),
     customColors: normalizeCustomColors(value.customColors),
+    newNoteShortcut: typeof value.newNoteShortcut === "string" ? value.newNoteShortcut : "",
   };
 }

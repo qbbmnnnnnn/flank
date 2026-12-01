@@ -428,6 +428,16 @@ npm test
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
+三层自动化测试（均在 `package.json` 之外单独运行或随 `npm test` 执行）：
+
+| 层 | 位置 | 覆盖 |
+| --- | --- | --- |
+| 状态机竞态（Vitest，jsdom + 假 Tauri IPC + 假时钟） | `src/features/dock/__tests__/` | 轨道/面板/二者联动在快速点击、慢 IPC（`bridge.latency`）、失焦、关闭重开、拖拽中途 reload 等序列下的最终状态；基于模型的随机压力（固定种子） |
+| 真实浏览器（Playwright 库 API） | `tests/browser/dock-scenarios.mjs`，入口 `node scripts/test-browser.mjs` 或 `npm run test:e2e` | 悬停扫掠后无残留位移/类；快速悬停+点击的帧预算（p95 < 34ms、无 >50ms 长任务）；双击归档只生效一次；拖拽排序；收起/展开快速循环 |
+| 原生冒烟（CDP + Win32 逐帧采样） | `scripts/smoke-dock-native.mjs` + `scripts/native/dock-region-sampler.ps1` | 真实窗口区域是否跟随最终状态、悬停期间区域变更次数、任何一帧出现标题栏/边框样式或 DWM 边框色、IPC 往返延迟 |
+
+浏览器测试只复用本机已缓存的 Playwright/Chromium 版本，不自动下载（见 `AGENTS.md`）；`scripts/test-browser.mjs` 发现版本不匹配时直接报告退出。
+
 原生窗口行为不能只靠浏览器预览验证。每次修改以下内容后必须完全退出并重启 Tauri 应用：
 
 - `tauri.conf.json`；
@@ -447,3 +457,70 @@ cargo check --manifest-path src-tauri/Cargo.toml
 7. 在 100%、125%、150% DPI 下测试；
 8. 将 Dock 拖到另一侧或另一显示器后重复测试；
 9. 检查是否出现默认标题栏、黑色背景、尺寸闪动或动画裁切。
+
+---
+
+## 16. 快速操作下的面板状态机：最后一个请求说了算
+
+### 现象
+
+失焦关闭后 60ms 内重新点同一便签：面板消失。关闭后立刻点「＋」并开始输入：编辑器连同刚输入的内容一起消失。关闭 → 打开 → 再关闭：窗口已隐藏，但面板 DOM 仍处于打开状态。
+
+### 原因
+
+`handleOpen` / `handleClose` 是带 `await` 的异步函数，且没有互斥。较早开始的 `handleClose` 在 `await preparePanelAnimation()` / `await playPanelExit()` 之后恢复执行时，会把新请求已经写好的状态覆盖成关闭。另一个陷阱：被 `kill()` 的 GSAP Tween 的 promise 永远不会 settle（Timeline 的子 tween 被杀后会"完成"，裸 Tween 不会），`await` 悬挂与否取决于被杀的是哪种动画。
+
+### 约束
+
+- `requestSeq`：每个 open / close 请求自增；处理函数在每个 `await` 之后检查 `stale()`，过期即返回，不再写状态。discard 不占序号（它不应取消用户刚发起的切换）。
+- 所有面板动画通过 `runMotion()` 登记，`stopPanelMotion()` 用 `progress(1)` 跳到终点并 resolve，而不是 `kill()`：被打断的入场不会停在半路，`await` 一定会结束，`panelHitRegion.run()` 的 `animating` 计数也不会泄漏（否则面板的命中区域会永久停留在整窗）。
+- 入场开头 `clearProps: "transform,opacity,visibility"`：退场的 `autoAlpha: 0` 会留下 `visibility: hidden`，而入场本身不碰 visibility，否则入场的前 0.56s 面板实际不可见。
+- 不走入场的路径（同便签重开、切换中再点同一张）必须 `revealPanel()`，清除被打断的退场留下的隐藏状态。
+
+---
+
+## 17. 命中区域不追逐动画帧
+
+### 现象
+
+悬停时 Dock 卡顿；每次悬停触发十几次 `SetWindowRgn(..., TRUE)`，每次都强制整窗重绘。区域只覆盖卡片当前位置，动画中途点击会落空。
+
+### 约束
+
+- 轨道区域（`hitRegion.ts`）由**布局盒 + 交互状态**计算：卡片用 `offsetLeft/offsetTop/offsetWidth/offsetHeight`（不受 CSS transform 影响），指针在轨道内或卡片处于悬停/激活/显示操作/吸附（`.nearest`）时，区域覆盖整段水平行程与外边缘 `1.14x` 缩放（`MAX_PEEK * scale + offsetWidth * 0.14 + 4px`）及纵向缩放余量（`offsetHeight * 0.07 + 4px`）；卡片退出激活/悬停后保留 `380ms` 再收紧，确保 `340ms` 的 GSAP `quickTo` 缩回动画不被硬切。
+- MutationObserver 忽略 `.note-tab`、`.dock-rail`、`.rail-controls`、`.adaptive-control`、`.collapsed-launcher` 上的 `style` 写入（GSAP 每帧都写），其余变化（class、子节点、按钮可见性）才重新测量；相同结果不重复发送。悬停由模块自己的捕获阶段 `pointerenter/leave` 追踪，且必须检查 `event.target` 本身（不能用 `.closest(".note-tab")`，否则跨 `.title`/`.quick-actions` 子元素会误判离开）。
+- 入场/收起/展开动画期间轨道通过 `hitRegion.hold()` 保持整窗区域，避免 `back.out` 回弹越界被裁切。
+- 面板同理：动画期间通过 `panelHitRegion.hold()` / `run()` 扩至整窗**物理像素**（乘以 `devicePixelRatio`），并始终排除顶部 `32px * scale` 防护带（前端 `TOP_CHROME_GUARD` + Rust `clip_regions_with_min_top` 双重裁剪，且 `SetWindowRgn` 前后均执行 `enforce_panel_frameless`），静止后收紧到纸张边界。
+- Rust 侧 `clip_regions()` / `clip_regions_with_min_top()` 把每个矩形裁剪到窗口可绘制区并丢弃倒置/越界矩形，避免 `CombineRgn` 得到空区域后前端反复重试。
+- `SetWindowRgn` 的 `bRedraw` 保持 `TRUE`：tao 的透明窗口有重定向表面，改为 `FALSE` 可能暴露陈旧像素。性能靠"区域变更次数从每帧一次降到每次交互 2–4 次"来保证，而不是靠跳过重绘。
+
+---
+
+## 18. 轨道的幂等与合并
+
+| 机制 | 约束 |
+| --- | --- |
+| `setupQuickSetters()` | 增量：只给新卡片创建 `quickTo`，删除已移除卡片的；拖拽中直接返回。 |
+| `setupNoteSortable()` | 仅在"便签数 ≥ 2"这一状态变化时重建；拖拽进行中绝不销毁，否则 `sorting` 永远为 true、悬停与点击全部失效。拖拽结束后再补做。 |
+| `resizeDock()` | 同一时刻只允许一个排队中的 resize pass；pass 开头先让出一个宏任务，使同一波事件（显式请求 + watcher + 多条 settings-updated）合并成一次原生 resize。 |
+| `mutateNote()` | 同一便签的归档/删除在途时忽略后续点击；同时抑制由轨道窗口被激活引起的失焦关闭。 |
+| `reorderDockNotes()` | 保存排序期间延后 `loadDockNotes`，避免旧顺序闪回；失败时回滚并统一在 `finally` 里 reload。 |
+| `onPanelSave()` | 只有面板当前仍显示的便签才能成为激活标签：保存落地时用户已切走的话，不得把高亮抢回来。 |
+
+---
+
+## 19. 焦点与展开请求
+
+- 面板 `onFocusChanged` 在获得焦点时发送 `dock-panel:focused`；轨道收到后清掉失焦 grace 期排定的关闭（快速 Alt-Tab 回来不再关掉面板）。
+- 按下卡片或其快速操作按钮会激活轨道窗口从而让面板失焦，这不是"点击外部"：`onRootPointerDown` 与 `mutateNote` 都会延长 `suppressBlurUntil` 并取消待执行的关闭。
+- 启动器在淡入期间就已可点击，但此时 `dockTransitioning` 仍为 true：`expandDock` / `onCollapsedPointerDown` 把请求记入 `expandRequested`，收起动画落地后立即展开，而不是丢弃这次点击。
+- 收起状态下在设置里切换左右边：`placeCollapsedDock()` 立即把 40px 窗口挪到新边缘。
+
+---
+
+## 20. 测试基线
+
+- `npm test`：Vitest 15 个文件 140 项通过（其中 `src/features/dock/__tests__/` 60 项为 Dock 竞态/协议/命中区域用例）。
+- `cargo test --lib`（x64 VS 环境）：18 项通过（含 `dock_region` 裁剪用例）。
+- `node scripts/test-browser.mjs`：6 个浏览器场景通过（Playwright 1.57 / Chromium v1200，复用 1420 端口的 dev server）。
+- 原生冒烟：见 `PROGRESS.md`。

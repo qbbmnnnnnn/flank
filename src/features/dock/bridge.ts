@@ -50,6 +50,8 @@ export const DOCK_BRIDGE = {
   discard: "dock-panel:discard",
   discarded: "dock-panel:discarded",
   blurred: "dock-panel:blurred",
+  /** The panel regained focus; the rail drops any close a blur had scheduled. */
+  focused: "dock-panel:focused",
   requestClose: "dock-panel:request-close",
   createNote: "dock:create-note",
   hidden: "dock:hidden",

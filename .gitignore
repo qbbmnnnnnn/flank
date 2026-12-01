@@ -146,7 +146,8 @@ out/
 /.research-noty/
 .Artifacts/*
 .pi/*
-playwright.config.ts
+# playwright.config.ts is versioned on purpose: it scopes discovery to tests/*.e2e.ts
+# and reuses the dev server. Delete this line only if a local-only config is wanted.
 
 # ---------------------------------------------------------------------------
 # Tauri updater 签名私钥（绝不能提交；公钥写在 tauri.conf.json 里）

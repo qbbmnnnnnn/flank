@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verification & Acceptance"
+  short_description: "Verify runnable demo paths, audit 4-dimension UI restyles, reproduce hard bugs, and check release readiness."
+  default_prompt: "Use $verification-acceptance to run full tests, walk the real demo path, triage blockers vs backlog, and update PROGRESS.md."

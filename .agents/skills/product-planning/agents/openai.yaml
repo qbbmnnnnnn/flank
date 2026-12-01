@@ -1,0 +1,4 @@
+interface:
+  display_name: "Product Planning"
+  short_description: "Turn ideas into a concise Chinese one-page PRD, MVP feature map, and observable acceptance criteria."
+  default_prompt: "Use $product-planning to align the 4 MVP anchors, write docs/prd.md, and initialize the feature map in PROGRESS.md."
