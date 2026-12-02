@@ -112,6 +112,7 @@ const pendingDiscards = new Map<string, { resolve: () => void; reject: (cause: E
 const mutatingNotes = new Set<string>();
 
 type DockNativePointerEvent = { phase: "enter" | "move" | "leave" | "down" | "up"; x: number; y: number; primaryPressed: boolean };
+type DockPlacement = { side: "left" | "right"; screenHeight: number; scaleFactor: number };
 
 const compact = computed(() => screenHeight.value <= 800);
 const visibleCount = ref(5);
@@ -122,6 +123,8 @@ const peekScale = computed(() => layout.value.scale);
 let layoutQueue = Promise.resolve();
 /** True while a resize pass is queued but not started; later requests join it. */
 let resizeQueued = false;
+/** Deferred DPI sync when `onScaleChanged` arrives mid-drag or mid-collapse/expand. */
+let scaleRefreshPending = false;
 let unlistenScale: (() => void) | undefined;
 let unlistenSettings: (() => void) | undefined;
 let unlistenNotesChanged: (() => void) | undefined;
@@ -173,6 +176,23 @@ async function applyDockSettings(settings: AppSettings) {
   await resizeDock();
 }
 
+function applyPlacementMetrics(placement: DockPlacement | null | undefined) {
+  if (placement && Number.isFinite(placement.screenHeight) && placement.screenHeight > 0) {
+    screenHeight.value = placement.screenHeight;
+  }
+}
+
+function syncDockForScaleChange() {
+  if (disposed) return;
+  if (dockTransitioning.value || collapsedDragging.value) {
+    scaleRefreshPending = true;
+    return;
+  }
+  scaleRefreshPending = false;
+  if (dockCollapsed.value) void placeCollapsedDock();
+  else void resizeDock();
+}
+
 function resizeDock(force = false) {
   if ((dockCollapsed.value || dockTransitioning.value) && !force) return layoutQueue;
   // A pass reads the layout when it runs, so one queued pass serves every
@@ -183,23 +203,15 @@ function resizeDock(force = false) {
     // Let the rest of this burst of events land first, so one pass serves them all.
     await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     resizeQueued = false;
+    if (disposed || ((dockCollapsed.value || dockTransitioning.value) && !force)) return;
     if (!isTauriRuntime()) return;
-    const win = await getDockWindow();
-    if (!win) return;
-    await updateDisplayMetrics();
-    if (macOS) {
-      await invokeTauri("resize_and_snap_dock", {
-        anchorSide: side.value,
-        logicalWidth: layout.value.railWidth,
-        logicalHeight: layout.value.windowHeight,
-      });
-    } else {
-      // Preserve the existing Windows behavior exactly: resize through the
-      // window API, then select the monitor from the resized Dock center.
-      const { LogicalSize } = await import("@tauri-apps/api/dpi");
-      await win.setSize(new LogicalSize(layout.value.railWidth, layout.value.windowHeight));
-      await snapNativeWindow();
-    }
+    const placement = await invokeTauri<DockPlacement>("resize_and_snap_dock", {
+      anchorSide: side.value,
+      logicalWidth: layout.value.railWidth,
+      logicalHeight: layout.value.windowHeight,
+    });
+    applyPlacementMetrics(placement);
+    hitRegion?.refresh();
     await emitToPanel(DOCK_BRIDGE.railResize, { railWidth: layout.value.railWidth });
   }).catch((error) => console.error("Unable to size Dock", error));
   return layoutQueue;
@@ -775,31 +787,8 @@ function deleteNote(note: Note) {
   return mutateNote(note, "delete");
 }
 // ---------------------------------------------------------------------------
-// Screen-edge centering (kept for the existing Windows behavior)
+// Screen-edge placement and collapsed launcher choreography
 // ---------------------------------------------------------------------------
-
-async function snapNativeWindow() {
-  const win = await getDockWindow();
-  if (!win) return;
-  try {
-    const [{ monitorFromPoint }, { PhysicalPosition }, position, size, scaleFactor] = await Promise.all([
-      import("@tauri-apps/api/window"), import("@tauri-apps/api/dpi"), win.outerPosition(), win.outerSize(), win.scaleFactor(),
-    ]);
-    const railWidth = size.width;
-    const centerX = position.x + (side.value === "right" ? size.width - railWidth / 2 : railWidth / 2);
-    const centerY = position.y + size.height / 2;
-    const monitor = await monitorFromPoint(centerX, centerY);
-    if (!monitor) return;
-    await updateDisplayMetrics(monitor);
-    const target = {
-      x: side.value === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - size.width,
-      y: Math.round(monitor.position.y + (monitor.size.height - size.height) / 2),
-    };
-    await win.setPosition(new PhysicalPosition(target.x, target.y));
-  } catch {
-    // Keep the current position if a window manager rejects repositioning.
-  }
-}
 
 async function animateVisibility(
   target: gsap.TweenTarget,
@@ -821,42 +810,24 @@ async function collapseDock() {
   await closePanel();
   hideControls(true);
 
-  const win = await getDockWindow();
   const collapseControl = root.value?.querySelector<HTMLElement>('[data-control="collapse"]');
-  let targetPosition: { x: number; y: number } | null = null;
+  const rect = collapseControl?.getBoundingClientRect();
+  const anchorOffsetY = rect && rect.height > 0 ? rect.top + rect.height / 2 : null;
   try {
-    if (win && collapseControl) {
-      const [{ monitorFromPoint }, position, scaleFactor] = await Promise.all([
-        import("@tauri-apps/api/window"), win.outerPosition(), win.scaleFactor(),
-      ]);
-      const rect = collapseControl.getBoundingClientRect();
-      const centerX = position.x + (rect.left + rect.width / 2) * scaleFactor;
-      const centerY = position.y + (rect.top + rect.height / 2) * scaleFactor;
-      const monitor = await monitorFromPoint(centerX, centerY);
-      if (monitor) {
-        const physicalSize = Math.round(COLLAPSED_DOCK_SIZE * monitor.scaleFactor);
-        targetPosition = {
-          x: side.value === "left"
-            ? monitor.position.x
-            : monitor.position.x + monitor.size.width - physicalSize,
-          y: Math.round(gsap.utils.clamp(
-            monitor.position.y,
-            monitor.position.y + monitor.size.height - physicalSize,
-            centerY - physicalSize / 2,
-          )),
-        };
-      }
-    }
-
     const rail = root.value?.querySelector<HTMLElement>(".dock-rail");
     if (rail) await animateVisibility(rail, { autoAlpha: 0, x: 18 * -inward(), duration: .2, ease: "power2.in" });
     dockCollapsed.value = true;
     await nextTick();
 
-    if (win && targetPosition) {
-      const { LogicalSize, PhysicalPosition } = await import("@tauri-apps/api/dpi");
-      await win.setSize(new LogicalSize(COLLAPSED_DOCK_SIZE, COLLAPSED_DOCK_SIZE));
-      await win.setPosition(new PhysicalPosition(targetPosition.x, targetPosition.y));
+    if (isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const placement = await invoke<DockPlacement>("collapse_dock_window", {
+        anchorSide: side.value,
+        logicalSize: COLLAPSED_DOCK_SIZE,
+        anchorOffsetY,
+      });
+      applyPlacementMetrics(placement);
+      hitRegion?.refresh();
     }
 
     if (collapsedLauncher.value) {
@@ -881,80 +852,65 @@ async function collapseDock() {
     if (expandRequested) {
       expandRequested = false;
       void expandDock();
+    } else if (scaleRefreshPending) {
+      syncDockForScaleChange();
     }
   }
 }
 
 /** Move the 40px collapsed window to the current side's screen edge, keeping its height. */
 async function placeCollapsedDock() {
-  const win = await getDockWindow();
-  if (!win) return;
+  if (!isTauriRuntime()) return;
   try {
-    const [{ monitorFromPoint }, { PhysicalPosition }, position, size] = await Promise.all([
-      import("@tauri-apps/api/window"), import("@tauri-apps/api/dpi"), win.outerPosition(), win.outerSize(),
-    ]);
-    const monitor = await monitorFromPoint(position.x + size.width / 2, position.y + size.height / 2);
-    if (!monitor) return;
-    const x = side.value === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - size.width;
-    await win.setPosition(new PhysicalPosition(x, position.y));
+    const placement = await invokeTauri<DockPlacement>("collapse_dock_window", {
+      anchorSide: side.value,
+      logicalSize: COLLAPSED_DOCK_SIZE,
+      anchorOffsetY: null,
+    });
+    applyPlacementMetrics(placement);
+    hitRegion?.refresh();
   } catch (error) {
     console.error("Unable to move the collapsed Dock", error);
   }
 }
 
 async function snapCollapsedDock() {
-  const win = await getDockWindow();
-  if (!win) return;
+  if (!isTauriRuntime()) return;
   try {
-    const [{ currentMonitor, monitorFromPoint }, { PhysicalPosition }, position, size] = await Promise.all([
-      import("@tauri-apps/api/window"), import("@tauri-apps/api/dpi"), win.outerPosition(), win.outerSize(),
-    ]);
-    const centerX = position.x + size.width / 2;
-    const centerY = position.y + size.height / 2;
-    const monitor = await monitorFromPoint(centerX, centerY) ?? await currentMonitor();
-    if (!monitor) return;
-    const leftDistance = Math.abs(centerX - monitor.position.x);
-    const rightDistance = Math.abs(monitor.position.x + monitor.size.width - centerX);
-    const snappedSide: "left" | "right" = leftDistance <= rightDistance ? "left" : "right";
-    const x = snappedSide === "left"
-      ? monitor.position.x
-      : monitor.position.x + monitor.size.width - size.width;
-    const y = Math.round(gsap.utils.clamp(
-      monitor.position.y,
-      monitor.position.y + monitor.size.height - size.height,
-      position.y,
-    ));
-    await win.setPosition(new PhysicalPosition(x, y));
+    const placement = await invokeTauri<DockPlacement>("snap_collapsed_dock", {
+      logicalSize: COLLAPSED_DOCK_SIZE,
+    });
+    if (!placement) return;
+    applyPlacementMetrics(placement);
+    const snappedSide: "left" | "right" = placement.side === "left" ? "left" : "right";
     if (side.value !== snappedSide) {
       side.value = snappedSide;
       await appService.updateSettings({ dockSide: snappedSide });
     }
-    await updateDisplayMetrics(monitor);
+    hitRegion?.refresh();
   } catch (error) {
     console.error("Unable to snap collapsed Dock", error);
   }
 }
 
 async function restoreExpandedWindow() {
-  const win = await getDockWindow();
-  if (!win) return;
-  const [{ monitorFromPoint }, { LogicalSize, PhysicalPosition }, position, size] = await Promise.all([
-    import("@tauri-apps/api/window"), import("@tauri-apps/api/dpi"), win.outerPosition(), win.outerSize(),
-  ]);
-  const monitor = await monitorFromPoint(position.x + size.width / 2, position.y + size.height / 2);
-  if (!monitor) {
-    await resizeDock(true);
-    return;
+  if (!isTauriRuntime()) return;
+  const appliedHeight = layout.value.windowHeight;
+  const placement = await invokeTauri<DockPlacement>("resize_and_snap_dock", {
+    anchorSide: side.value,
+    logicalWidth: layout.value.railWidth,
+    logicalHeight: appliedHeight,
+  });
+  applyPlacementMetrics(placement);
+  await nextTick();
+  if (placement && layout.value.windowHeight !== appliedHeight) {
+    await invokeTauri<DockPlacement>("resize_and_snap_dock", {
+      anchorSide: side.value,
+      logicalWidth: layout.value.railWidth,
+      logicalHeight: layout.value.windowHeight,
+    });
   }
-  await updateDisplayMetrics(monitor);
-  const physicalWidth = Math.round(layout.value.railWidth * monitor.scaleFactor);
-  const physicalHeight = Math.round(layout.value.windowHeight * monitor.scaleFactor);
-  const x = side.value === "left"
-    ? monitor.position.x
-    : monitor.position.x + monitor.size.width - physicalWidth;
-  const y = Math.round(monitor.position.y + (monitor.size.height - physicalHeight) / 2);
-  await win.setSize(new LogicalSize(layout.value.railWidth, layout.value.windowHeight));
-  await win.setPosition(new PhysicalPosition(x, y));
+  hitRegion?.refresh();
   await emitToPanel(DOCK_BRIDGE.railResize, { railWidth: layout.value.railWidth });
 }
 
@@ -996,6 +952,7 @@ async function expandDock() {
   } finally {
     releaseRegion?.();
     dockTransitioning.value = false;
+    if (scaleRefreshPending) syncDockForScaleChange();
   }
 }
 
@@ -1036,15 +993,26 @@ async function onCollapsedPointerDown(event: PointerEvent) {
   let shouldExpand = false;
   let shouldSnap = false;
   try {
-    const before = await win.outerPosition();
+    const [before, beforeScaleRaw] = await Promise.all([win.outerPosition(), win.scaleFactor()]);
+    const beforeScale = beforeScaleRaw > 0 ? beforeScaleRaw : 1;
+    const beforeLogical = { x: before.x / beforeScale, y: before.y / beforeScale };
     let maximumDistance = 0;
     unlistenMoved = await win.onMoved(({ payload: position }) => {
-      maximumDistance = Math.max(maximumDistance, Math.hypot(position.x - before.x, position.y - before.y));
+      const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : beforeScale;
+      maximumDistance = Math.max(
+        maximumDistance,
+        Math.hypot(position.x / dpr - beforeLogical.x, position.y / dpr - beforeLogical.y),
+        Math.hypot(position.x - before.x, position.y - before.y) / Math.max(beforeScale, dpr),
+      );
     });
-    await win.startDragging();
+    await invokeTauri("start_dock_drag");
     await waitForPrimaryMouseRelease();
-    const after = await win.outerPosition();
-    maximumDistance = Math.max(maximumDistance, Math.hypot(after.x - before.x, after.y - before.y));
+    const [after, afterScaleRaw] = await Promise.all([win.outerPosition(), win.scaleFactor()]);
+    const afterScale = afterScaleRaw > 0 ? afterScaleRaw : 1;
+    maximumDistance = Math.max(
+      maximumDistance,
+      Math.hypot(after.x / afterScale - beforeLogical.x, after.y / afterScale - beforeLogical.y),
+    );
     if (maximumDistance >= COLLAPSED_DRAG_THRESHOLD) shouldSnap = true;
     else shouldExpand = true;
   } catch (error) {
@@ -1062,6 +1030,7 @@ async function onCollapsedPointerDown(event: PointerEvent) {
     if (dockCollapsed.value && collapsedLauncher.value) {
       gsap.set(collapsedLauncher.value, { autoAlpha: 1, scale: 1 });
     }
+    if (scaleRefreshPending) syncDockForScaleChange();
   } else if (shouldExpand) {
     await expandDock();
   }
@@ -1111,7 +1080,7 @@ onMounted(async () => {
   try {
     await applyDockSettings(await appService.getSettings());
     const win = await getDockWindow();
-    unlistenScale = await win?.onScaleChanged(() => void resizeDock());
+    unlistenScale = await win?.onScaleChanged(() => syncDockForScaleChange());
     const { listen } = await import("@tauri-apps/api/event");
     unlistenSettings = await listen<AppSettings>("settings-updated", (event) => void applyDockSettings(event.payload));
     unlistenNotesChanged = await listen("notes:changed", () => void loadDockNotes());

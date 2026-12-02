@@ -73,6 +73,19 @@ export interface NativeStep {
 type Point = { x: number; y: number };
 type Size = { width: number; height: number };
 
+export interface MonitorSpec {
+  position: Point;
+  size: Size;
+  scaleFactor: number;
+}
+
+/** 1920x1080 at 100%: logical and physical coordinates coincide. */
+export const MONITOR: MonitorSpec = {
+  position: { x: 0, y: 0 },
+  size: { width: 1920, height: 1080 },
+  scaleFactor: 1,
+};
+
 export const DOCK_PANEL_STAGED_WIDTH = 536;
 
 /** Fake-clock statistics used by `settle()` to detect a quiet IPC chain. */
@@ -175,6 +188,12 @@ export class FakeWindow {
     this.bridge.focusWindow(other);
   }
 
+  /** Test hook: Windows sent `WM_DPICHANGED` (`tauri://scale-change`). */
+  triggerScaleChange(scaleFactor: number) {
+    this.scale = scaleFactor;
+    for (const listener of [...this.scaleChanged]) listener({ scaleFactor });
+  }
+
   /** Called by the bridge only; fires `onFocusChanged` like Windows would. */
   setFocused(focused: boolean) {
     if (this.focused === focused) return false;
@@ -198,6 +217,9 @@ export class DockBridge {
   readonly consoleErrors: string[] = [];
   notes: NoteRecord[] = [];
   settings: AppSettings = { ...DEFAULT_SETTINGS };
+  monitors: MonitorSpec[] = [{ ...MONITOR }];
+  /** Optional hook executed when `start_dock_drag` runs, simulating user cursor travel. */
+  onStartDrag?: (win: FakeWindow) => void;
   readonly windows = new Map<string, FakeWindow>();
   private listeners = new Map<string, Map<string, Map<EventHandler, (event: { payload: unknown }) => void>>>();
   private commands = new Map<string, CommandImpl>();
@@ -245,6 +267,8 @@ export class DockBridge {
     this.consoleErrors.length = 0;
     this.notes = [];
     this.settings = { ...DEFAULT_SETTINGS };
+    this.monitors = [{ position: { ...MONITOR.position }, size: { ...MONITOR.size }, scaleFactor: MONITOR.scaleFactor }];
+    this.onStartDrag = undefined;
     this.listeners.clear();
     this.commands.clear();
     this.label = "dock";
@@ -435,14 +459,82 @@ export class DockBridge {
       this.toasts.push({ message: args?.message as string, kind: (args?.kind as string) ?? "info" });
     });
 
-    // Native Dock panel choreography, mirroring `show_dock_panel` & friends in
-    // `src-tauri/src/commands/system.rs`.
+    // Native Dock & panel choreography, mirroring `src-tauri/src/commands/system.rs`.
+    this.commands.set("resize_and_snap_dock", (args) => {
+      const dock = this.window("dock");
+      const anchorSide = args?.anchorSide === "left" ? "left" : "right";
+      const logicalWidth = Number(args?.logicalWidth ?? 104);
+      const logicalHeight = Number(args?.logicalHeight ?? 720);
+      const monitor = this.resolveMonitorForWindow(dock, anchorSide);
+      const width = Math.round(logicalWidth * monitor.scaleFactor);
+      const height = Math.round(logicalHeight * monitor.scaleFactor);
+      const x = anchorSide === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - width;
+      const y = Math.round(monitor.position.y + Math.max(0, monitor.size.height - height) / 2);
+      this.applyAtomicWindowBounds(dock, x, y, width, height, monitor.scaleFactor);
+      return {
+        side: anchorSide,
+        screenHeight: monitor.size.height / monitor.scaleFactor,
+        scaleFactor: monitor.scaleFactor,
+      };
+    });
+    this.commands.set("collapse_dock_window", (args) => {
+      const dock = this.window("dock");
+      const anchorSide = args?.anchorSide === "left" ? "left" : "right";
+      const logicalSize = Number(args?.logicalSize ?? 40);
+      const anchorOffsetY = typeof args?.anchorOffsetY === "number" ? args.anchorOffsetY : null;
+      const monitor = this.resolveMonitorForWindow(dock, anchorSide);
+      const size = Math.round(logicalSize * monitor.scaleFactor);
+      const centerY = anchorOffsetY !== null
+        ? dock.position.y + anchorOffsetY * monitor.scaleFactor
+        : dock.position.y + dock.size.height / 2;
+      const x = anchorSide === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - size;
+      const maxY = Math.max(monitor.position.y, monitor.position.y + monitor.size.height - size);
+      const y = Math.round(Math.min(maxY, Math.max(monitor.position.y, centerY - size / 2)));
+      this.applyAtomicWindowBounds(dock, x, y, size, size, monitor.scaleFactor);
+      return {
+        side: anchorSide,
+        screenHeight: monitor.size.height / monitor.scaleFactor,
+        scaleFactor: monitor.scaleFactor,
+      };
+    });
+    this.commands.set("snap_collapsed_dock", (args) => {
+      const dock = this.window("dock");
+      const logicalSize = Number(args?.logicalSize ?? 40);
+      const monitor = this.resolveMonitorForWindow(dock, null);
+      const centerX = dock.position.x + dock.size.width / 2;
+      const leftDist = Math.abs(centerX - monitor.position.x);
+      const rightDist = Math.abs(monitor.position.x + monitor.size.width - centerX);
+      const side = leftDist <= rightDist ? "left" : "right";
+      const size = Math.round(logicalSize * monitor.scaleFactor);
+      const x = side === "left" ? monitor.position.x : monitor.position.x + monitor.size.width - size;
+      const maxY = Math.max(monitor.position.y, monitor.position.y + monitor.size.height - size);
+      const y = Math.round(Math.min(maxY, Math.max(monitor.position.y, dock.position.y)));
+      this.applyAtomicWindowBounds(dock, x, y, size, size, monitor.scaleFactor);
+      return {
+        side,
+        screenHeight: monitor.size.height / monitor.scaleFactor,
+        scaleFactor: monitor.scaleFactor,
+      };
+    });
+    this.commands.set("start_dock_drag", () => {
+      if (!this.primaryPressed) return;
+      const dock = this.window("dock");
+      this.native.push({ action: "dock:drag", at: Date.now() });
+      this.onStartDrag?.(dock);
+    });
     this.commands.set("show_dock_panel", (args) => {
+      const dock = this.window("dock");
       const window = this.panelWindow();
-      const staged = Math.round(DOCK_PANEL_STAGED_WIDTH * window.scale);
-      const left = args?.anchorSide === "left";
-      if (window.size.width !== staged) window.size.width = staged;
-      window.position = { x: left ? 0 : MONITOR.size.width - staged, y: 180 };
+      const anchorSide = args?.anchorSide === "left" ? "left" : "right";
+      const monitor = this.resolveMonitorForWindow(dock, anchorSide);
+      const staged = Math.round(DOCK_PANEL_STAGED_WIDTH * monitor.scaleFactor);
+      const height = Math.round(720 * monitor.scaleFactor);
+      const left = anchorSide === "left";
+      window.scale = monitor.scaleFactor;
+      window.size = { width: staged, height };
+      const maxY = Math.max(monitor.position.y, monitor.position.y + monitor.size.height - height);
+      const y = Math.round(Math.min(maxY, Math.max(monitor.position.y, dock.position.y + dock.size.height / 2 - height / 2)));
+      window.position = { x: left ? monitor.position.x : monitor.position.x + monitor.size.width - staged, y };
       window.region = "full";
       window.visible = true;
       this.native.push({ action: "dock-panel:show", detail: "full", at: Date.now() });
@@ -473,6 +565,48 @@ export class DockBridge {
     });
   }
 
+  resolveMonitorForWindow(win: FakeWindow, anchorSide: "left" | "right" | null): MonitorSpec {
+    const monitors = this.monitors.length ? this.monitors : [MONITOR];
+    const probeX = anchorSide === "left"
+      ? win.position.x + 1
+      : anchorSide === "right"
+        ? win.position.x + Math.max(0, win.size.width - 1)
+        : win.position.x + win.size.width / 2;
+    const probeY = win.position.y + win.size.height / 2;
+    let bestOverlap = 0;
+    let best: MonitorSpec | null = null;
+    let bestContainsProbe = false;
+    for (const mon of monitors) {
+      const w = Math.min(win.position.x + win.size.width, mon.position.x + mon.size.width) - Math.max(win.position.x, mon.position.x);
+      const h = Math.min(win.position.y + win.size.height, mon.position.y + mon.size.height) - Math.max(win.position.y, mon.position.y);
+      const overlap = w > 0 && h > 0 ? w * h : 0;
+      if (overlap <= 0) continue;
+      const containsProbe = probeX >= mon.position.x && probeX < mon.position.x + mon.size.width && probeY >= mon.position.y && probeY < mon.position.y + mon.size.height;
+      if (overlap > bestOverlap + 0.5 || (Math.abs(overlap - bestOverlap) <= 0.5 && containsProbe && !bestContainsProbe)) {
+        bestOverlap = overlap;
+        best = mon;
+        bestContainsProbe = containsProbe;
+      }
+    }
+    if (best) return best;
+    return monitors.reduce((closest, mon) => {
+      const dist = (m: MonitorSpec) => {
+        const cx = Math.min(m.position.x + m.size.width, Math.max(m.position.x, probeX));
+        const cy = Math.min(m.position.y + m.size.height, Math.max(m.position.y, probeY));
+        return (probeX - cx) ** 2 + (probeY - cy) ** 2;
+      };
+      return dist(mon) < dist(closest) ? mon : closest;
+    }, monitors[0]);
+  }
+
+  private applyAtomicWindowBounds(win: FakeWindow, x: number, y: number, width: number, height: number, scaleFactor: number) {
+    win.scale = scaleFactor;
+    win.size = { width, height };
+    win.position = { x, y };
+    this.native.push({ action: `${win.label}:resize`, detail: `${width}x${height}`, at: Date.now() });
+    this.native.push({ action: `${win.label}:move`, detail: `${x},${y}`, at: Date.now() });
+  }
+
   // --- assertion helpers -----------------------------------------------------
 
   callsTo(command: string) {
@@ -489,13 +623,6 @@ export class DockBridge {
 }
 
 export const bridge = new DockBridge();
-
-/** 1920x1080 at 100%: logical and physical coordinates coincide. */
-export const MONITOR = {
-  position: { x: 0, y: 0 },
-  size: { width: 1920, height: 1080 },
-  scaleFactor: 1,
-};
 
 class LogicalSize {
   constructor(
@@ -528,9 +655,19 @@ export const tauriCore = () => ({ invoke: bridge.invoke, isTauri: () => true, co
 export const tauriEvent = () => ({ listen: bridge.listen, emit: bridge.emit, emitTo: bridge.emitTo });
 export const tauriWindow = () => ({
   getCurrentWindow: () => bridge.window(bridge.currentLabel()),
-  currentMonitor: () => bridge.later(() => MONITOR),
-  primaryMonitor: () => bridge.later(() => MONITOR),
-  monitorFromPoint: () => bridge.later(() => MONITOR),
+  currentMonitor: () => bridge.later(() => bridge.resolveMonitorForWindow(bridge.window(bridge.currentLabel()), null)),
+  primaryMonitor: () => bridge.later(() => bridge.monitors[0] ?? MONITOR),
+  monitorFromPoint: (x: number, y: number) =>
+    bridge.later(
+      () =>
+        bridge.monitors.find(
+          (mon) =>
+            x >= mon.position.x &&
+            x < mon.position.x + mon.size.width &&
+            y >= mon.position.y &&
+            y < mon.position.y + mon.size.height,
+        ) ?? null,
+    ),
   LogicalSize,
   LogicalPosition,
   PhysicalPosition,

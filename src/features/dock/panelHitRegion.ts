@@ -73,6 +73,28 @@ export interface PanelHitRegionController {
  * pixels, below `TOP_CHROME_GUARD`) for the animation's duration and the
  * observer tightens it once the paper settles.
  */
+function watchDevicePixelRatio(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  let media: MediaQueryList | null = null;
+  let disposed = false;
+  const handle = () => {
+    if (disposed) return;
+    arm();
+    onChange();
+  };
+  const arm = () => {
+    media?.removeEventListener?.("change", handle);
+    media = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    media?.addEventListener?.("change", handle);
+  };
+  arm();
+  return () => {
+    disposed = true;
+    media?.removeEventListener?.("change", handle);
+    media = null;
+  };
+}
+
 export function observePanelHitRegion(root: HTMLElement): PanelHitRegionController {
   let busy = false;
   let dirty = false;
@@ -135,6 +157,7 @@ export function observePanelHitRegion(root: HTMLElement): PanelHitRegionControll
   mutations.observe(root, { attributes: true, attributeFilter: ["style", "class"], childList: true, subtree: true });
   const sizes = new ResizeObserver(schedule);
   sizes.observe(root);
+  const stopDpr = watchDevicePixelRatio(schedule);
   window.addEventListener("resize", schedule);
   schedule();
   return {
@@ -144,6 +167,7 @@ export function observePanelHitRegion(root: HTMLElement): PanelHitRegionControll
       stopped = true;
       mutations.disconnect();
       sizes.disconnect();
+      stopDpr();
       window.removeEventListener("resize", schedule);
     },
   };

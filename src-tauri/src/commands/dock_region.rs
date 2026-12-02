@@ -131,7 +131,7 @@ pub fn set_dock_panel_hit_region(
     }
     let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
     let size = window.outer_size().map_err(|error| error.to_string())?;
-    let scale_factor = window.scale_factor().map_err(|error| error.to_string())?;
+    let scale_factor = super::system::native_window_scale_factor(&window)?;
     // Always exclude the top 32px logical strip on the panel window: the paper
     // is vertically centred well below it, and keeping `y < top_chrome_guard`
     // outside the HRGN makes it impossible for Win32 non-client caption repaints

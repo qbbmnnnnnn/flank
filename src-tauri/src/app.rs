@@ -308,28 +308,14 @@ pub fn run() {
             // Keep the compact Dock flush with the primary screen edge on first launch.
             if let Some(dock) = app.get_webview_window("dock") {
                 #[cfg(target_os = "macos")]
-                {
-                    crate::macos_dock::install(&dock)?;
-                    crate::commands::system::resize_and_snap_dock_impl(
-                        &dock,
-                        &settings.dock_side,
-                        104.0,
-                        720.0,
-                    )
-                    .map_err(std::io::Error::other)?;
-                }
-                #[cfg(not(target_os = "macos"))]
-                if let Some(monitor) = dock.primary_monitor()? {
-                    let screen_position = monitor.position();
-                    let screen_size = monitor.size();
-                    let dock_size = dock.outer_size()?;
-                    let x = if settings.dock_side == "left" { screen_position.x } else {
-                        screen_position.x + screen_size.width as i32 - dock_size.width as i32
-                    };
-                    let y = screen_position.y
-                        + ((screen_size.height.saturating_sub(dock_size.height)) / 2) as i32;
-                    dock.set_position(tauri::PhysicalPosition::new(x, y))?;
-                }
+                crate::macos_dock::install(&dock)?;
+                crate::commands::system::place_initial_dock(
+                    &dock,
+                    &settings.dock_side,
+                    104.0,
+                    720.0,
+                )
+                .map_err(std::io::Error::other)?;
                 if settings.dock_enabled {
                     dock.show()?;
                 }
@@ -380,6 +366,9 @@ pub fn run() {
             crate::commands::system::register_new_note_shortcut,
             crate::commands::system::toggle_dock_window,
             crate::commands::system::resize_and_snap_dock,
+            crate::commands::system::collapse_dock_window,
+            crate::commands::system::snap_collapsed_dock,
+            crate::commands::system::start_dock_drag,
             #[cfg(target_os = "windows")]
             crate::commands::dock_region::set_dock_hit_region,
             #[cfg(target_os = "windows")]

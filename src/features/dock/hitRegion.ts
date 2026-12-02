@@ -63,6 +63,30 @@ function railScale(root: HTMLElement) {
   return Number.isFinite(rail) && rail > 0 ? rail / BASE_RAIL_WIDTH : 1;
 }
 
+/** Re-arm a `resolution` media query on every DPI change so physical hit regions
+ *  update even when CSS box dimensions stay identical (e.g. 40x40 collapsed icon). */
+function watchDevicePixelRatio(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  let media: MediaQueryList | null = null;
+  let disposed = false;
+  const handle = () => {
+    if (disposed) return;
+    arm();
+    onChange();
+  };
+  const arm = () => {
+    media?.removeEventListener?.("change", handle);
+    media = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    media?.addEventListener?.("change", handle);
+  };
+  arm();
+  return () => {
+    disposed = true;
+    media?.removeEventListener?.("change", handle);
+    media = null;
+  };
+}
+
 export interface DockHitRegionController {
   /** Re-measure now, e.g. once an entrance animation the observer ignores has finished. */
   refresh(): void;
@@ -268,6 +292,7 @@ export function observeDockHitRegion(root: HTMLElement): DockHitRegionController
     }
   };
   const onResize = () => schedule();
+  const stopDpr = watchDevicePixelRatio(schedule);
   root.addEventListener("scroll", onScroll, true);
   root.addEventListener("pointerenter", onPointerEnter, true);
   root.addEventListener("pointerleave", onPointerLeave, true);
@@ -298,6 +323,7 @@ export function observeDockHitRegion(root: HTMLElement): DockHitRegionController
       expandedUntil = new WeakMap();
       mutations.disconnect();
       sizes.disconnect();
+      stopDpr();
       root.removeEventListener("scroll", onScroll, true);
       root.removeEventListener("pointerenter", onPointerEnter, true);
       root.removeEventListener("pointerleave", onPointerLeave, true);

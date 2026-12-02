@@ -4,6 +4,7 @@
 //! `NSTrackingArea` with `ActiveAlways` keeps pointer delivery event-driven,
 //! avoiding a permanent frontend-to-native polling loop.
 
+use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -11,11 +12,20 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventType, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSRect};
 use serde::Serialize;
 use tauri::{Emitter, Manager, WebviewWindow};
+
+thread_local! {
+    /// Genuine AppKit `LeftMouseDown` captured synchronously before WebKit IPC.
+    /// `tao::Window::drag_window` reads `[NSApp currentEvent]`, which has already
+    /// turned into an `ApplicationDefined` IPC wakeup by the time an async Tauri
+    /// command runs, causing `performWindowDragWithEvent:` to fail on macOS.
+    static LAST_DOCK_MOUSE_DOWN: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug)]
 struct DockTrackingIvars {
@@ -69,7 +79,10 @@ struct DockClickMonitor {
 }
 
 impl DockClickMonitor {
-    fn emit(&self, phase: &'static str) {
+    fn emit(&self, phase: &'static str, event: NonNull<NSEvent>) {
+        if phase == "up" {
+            LAST_DOCK_MOUSE_DOWN.with(|slot| *slot.borrow_mut() = None);
+        }
         // SAFETY: Both pointers belong to the process-lifetime Dock WebView.
         let window = unsafe { self.window.as_ref() };
         let view = unsafe { self.view.as_ref() };
@@ -85,6 +98,12 @@ impl DockClickMonitor {
             || point.y >= bounds.size.height
         {
             return;
+        }
+        if phase == "down" {
+            // SAFETY: `event` is a live `NSEvent` delivered on the AppKit main thread.
+            LAST_DOCK_MOUSE_DOWN.with(|slot| {
+                *slot.borrow_mut() = unsafe { Retained::retain(event.as_ptr()) };
+            });
         }
         let payload = DockNativePointerEvent {
             phase,
@@ -184,7 +203,7 @@ pub fn install(window: &WebviewWindow) -> tauri::Result<()> {
             } else {
                 "up"
             };
-            monitor.emit(phase);
+            monitor.emit(phase, event);
             event.as_ptr()
         });
         // SAFETY: The local monitor returns the original event unchanged.
@@ -194,4 +213,48 @@ pub fn install(window: &WebviewWindow) -> tauri::Result<()> {
             let _ = Retained::into_raw(token);
         }
     })
+}
+
+/// Start an AppKit window drag using the real `LeftMouseDown` captured before
+/// async WebKit IPC, so collapsed-Dock dragging works across every macOS display.
+pub fn start_drag(window: &WebviewWindow) -> Result<(), String> {
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return Ok(());
+    }
+    window
+        .with_webview(|webview| {
+            if NSEvent::pressedMouseButtons() & 1 == 0 {
+                return;
+            }
+            let Some(window_ptr) = NonNull::new(webview.ns_window().cast::<NSWindow>()) else {
+                return;
+            };
+            // SAFETY: `with_webview` runs on the AppKit main thread with a live NSWindow.
+            let ns_window = unsafe { window_ptr.as_ref() };
+            let _: () = unsafe { msg_send![ns_window, setMovable: true] };
+
+            let cached = LAST_DOCK_MOUSE_DOWN.with(|slot| slot.borrow_mut().take());
+            let drag_event = cached.or_else(|| {
+                let location = ns_window.convertPointFromScreen(NSEvent::mouseLocation());
+                let window_number: isize = unsafe { msg_send![ns_window, windowNumber] };
+                unsafe {
+                    msg_send![
+                        objc2::class!(NSEvent),
+                        mouseEventWithType: NSEventType::LeftMouseDown,
+                        location: location,
+                        modifierFlags: NSEventModifierFlags::empty(),
+                        timestamp: 0.0f64,
+                        windowNumber: window_number,
+                        context: Option::<&AnyObject>::None,
+                        eventNumber: 0isize,
+                        clickCount: 1isize,
+                        pressure: 1.0f32,
+                    ]
+                }
+            });
+            if let Some(event) = drag_event {
+                let _: () = unsafe { msg_send![ns_window, performWindowDragWithEvent: &*event] };
+            }
+        })
+        .map_err(|error| error.to_string())
 }

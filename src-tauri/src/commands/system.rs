@@ -191,90 +191,457 @@ pub fn show_main_window(app: tauri::AppHandle, route: Option<String>) -> Result<
     main.set_focus().map_err(|error| error.to_string())
 }
 
-#[cfg(target_os = "macos")]
-fn dock_target_position(
-    monitor_x: i32,
-    monitor_y: i32,
-    monitor_width: u32,
-    monitor_height: u32,
-    scale_factor: f64,
-    dock_width: f64,
-    dock_height: f64,
-    anchor_side: &str,
-) -> (f64, f64) {
-    // Tao reports monitor bounds in physical pixels, but AppKit positions
-    // windows in logical screen coordinates. Use the target monitor's scale
-    // explicitly: a hidden window can still report scale 1 before its first
-    // placement on a Retina display.
-    let monitor_x = f64::from(monitor_x) / scale_factor;
-    let monitor_y = f64::from(monitor_y) / scale_factor;
-    let monitor_width = f64::from(monitor_width) / scale_factor;
-    let monitor_height = f64::from(monitor_height) / scale_factor;
-    let x = if anchor_side == "left" {
-        monitor_x
-    } else {
-        monitor_x + monitor_width - dock_width
-    };
-    let y = monitor_y + (monitor_height - dock_height).max(0.0) / 2.0;
-    (x, y)
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockPlacement {
+    pub side: String,
+    pub screen_height: f64,
+    pub scale_factor: f64,
 }
 
-/// Resize and position the Dock as one native operation. WebKit on macOS can
-/// report the previous outer size for a frame after `set_size`; calculating the
-/// target from the requested logical size avoids the resulting gap/overflow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RectF64 {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl RectF64 {
+    fn overlap_area(self, other: Self) -> f64 {
+        let w = (self.x + self.width).min(other.x + other.width) - self.x.max(other.x);
+        let h = (self.y + self.height).min(other.y + other.height) - self.y.max(other.y);
+        if w > 0.0 && h > 0.0 {
+            w * h
+        } else {
+            0.0
+        }
+    }
+
+    fn contains_point(self, px: f64, py: f64) -> bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+
+    fn squared_distance_to(self, px: f64, py: f64) -> f64 {
+        let cx = px.clamp(self.x, self.x + self.width);
+        let cy = py.clamp(self.y, self.y + self.height);
+        (px - cx).powi(2) + (py - cy).powi(2)
+    }
+}
+
+/// Pick the monitor that owns `win_rect` in a unified coordinate space
+/// (Win32 virtual-screen physical pixels on Windows; CoreGraphics logical points on macOS).
+///
+/// Using overlap area (with an anchored-edge tie-breaker when `anchor_side` is known, and
+/// nearest-distance fallback if dragged past screen bounds) avoids `monitorFromPoint`
+/// logical/physical unit mismatches on Retina macOS and prevents an edge-snapped window
+/// from jumping to the neighbouring screen across a shared border.
+pub(crate) fn select_monitor_index(
+    monitors: &[RectF64],
+    win_rect: RectF64,
+    anchor_side: Option<&str>,
+) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let probe_x = match anchor_side {
+        Some("left") => win_rect.x + 1.0,
+        Some("right") => win_rect.x + (win_rect.width - 1.0).max(0.0),
+        _ => win_rect.x + win_rect.width * 0.5,
+    };
+    let probe_y = win_rect.y + win_rect.height * 0.5;
+
+    let mut best_overlap = 0.0f64;
+    let mut best_index: Option<usize> = None;
+    let mut best_contains_probe = false;
+    for (index, monitor) in monitors.iter().copied().enumerate() {
+        let overlap = monitor.overlap_area(win_rect);
+        if overlap <= 0.0 {
+            continue;
+        }
+        let contains_probe = monitor.contains_point(probe_x, probe_y);
+        let better = overlap > best_overlap + 0.5
+            || ((overlap - best_overlap).abs() <= 0.5 && contains_probe && !best_contains_probe);
+        if better {
+            best_overlap = overlap;
+            best_index = Some(index);
+            best_contains_probe = contains_probe;
+        }
+    }
+    if best_index.is_some() {
+        return best_index;
+    }
+
+    monitors
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.squared_distance_to(probe_x, probe_y)
+                .partial_cmp(&b.squared_distance_to(probe_x, probe_y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+}
+
+fn scale_len(logical: f64, unit_scale: f64, round_units: bool) -> f64 {
+    let scaled = logical * unit_scale;
+    if round_units {
+        scaled.round()
+    } else {
+        scaled
+    }
+}
+
+pub(crate) fn expanded_dock_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    anchor_side: &str,
+    logical_width: f64,
+    logical_height: f64,
+) -> RectF64 {
+    let width = scale_len(logical_width, unit_scale, round_units);
+    let height = scale_len(logical_height, unit_scale, round_units);
+    let x = if anchor_side == "left" {
+        monitor.x
+    } else {
+        monitor.x + monitor.width - width
+    };
+    let y = monitor.y + (monitor.height - height).max(0.0) * 0.5;
+    RectF64 {
+        x: if round_units { x.round() } else { x },
+        y: if round_units { y.round() } else { y },
+        width,
+        height,
+    }
+}
+
+pub(crate) fn collapsed_dock_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    win_y: f64,
+    win_height: f64,
+    anchor_side: &str,
+    logical_size: f64,
+    anchor_offset_y: Option<f64>,
+) -> RectF64 {
+    let size = scale_len(logical_size, unit_scale, round_units);
+    let center_y = match anchor_offset_y {
+        Some(offset) => win_y + offset * unit_scale,
+        None => win_y + win_height * 0.5,
+    };
+    let x = if anchor_side == "left" {
+        monitor.x
+    } else {
+        monitor.x + monitor.width - size
+    };
+    let max_y = (monitor.y + monitor.height - size).max(monitor.y);
+    let y = (center_y - size * 0.5).clamp(monitor.y, max_y);
+    RectF64 {
+        x: if round_units { x.round() } else { x },
+        y: if round_units { y.round() } else { y },
+        width: size,
+        height: size,
+    }
+}
+
+pub(crate) fn snapped_collapsed_dock_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    win_rect: RectF64,
+    logical_size: f64,
+) -> (&'static str, RectF64) {
+    let center_x = win_rect.x + win_rect.width * 0.5;
+    let left_distance = (center_x - monitor.x).abs();
+    let right_distance = (monitor.x + monitor.width - center_x).abs();
+    let side = if left_distance <= right_distance {
+        "left"
+    } else {
+        "right"
+    };
+    let size = scale_len(logical_size, unit_scale, round_units);
+    let x = if side == "left" {
+        monitor.x
+    } else {
+        monitor.x + monitor.width - size
+    };
+    let max_y = (monitor.y + monitor.height - size).max(monitor.y);
+    let y = win_rect.y.clamp(monitor.y, max_y);
+    (
+        side,
+        RectF64 {
+            x: if round_units { x.round() } else { x },
+            y: if round_units { y.round() } else { y },
+            width: size,
+            height: size,
+        },
+    )
+}
+
+pub(crate) fn dock_panel_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    rail_y: f64,
+    rail_height: f64,
+    anchor_side: &str,
+) -> RectF64 {
+    let width = scale_len(536.0, unit_scale, round_units);
+    let height = scale_len(720.0, unit_scale, round_units);
+    let x = if anchor_side == "left" {
+        monitor.x
+    } else {
+        monitor.x + monitor.width - width
+    };
+    let max_y = (monitor.y + monitor.height - height).max(monitor.y);
+    let y = (rail_y + rail_height * 0.5 - height * 0.5).clamp(monitor.y, max_y);
+    RectF64 {
+        x: if round_units { x.round() } else { x },
+        y: if round_units { y.round() } else { y },
+        width,
+        height,
+    }
+}
+
+fn monitor_unified_rect(monitor: &tauri::Monitor) -> RectF64 {
+    let pos = monitor.position();
+    let size = monitor.size();
+    if cfg!(target_os = "macos") {
+        let scale = monitor.scale_factor().max(0.01);
+        RectF64 {
+            x: f64::from(pos.x) / scale,
+            y: f64::from(pos.y) / scale,
+            width: f64::from(size.width) / scale,
+            height: f64::from(size.height) / scale,
+        }
+    } else {
+        RectF64 {
+            x: f64::from(pos.x),
+            y: f64::from(pos.y),
+            width: f64::from(size.width),
+            height: f64::from(size.height),
+        }
+    }
+}
+
+fn window_unified_rect(window: &tauri::WebviewWindow) -> Result<RectF64, String> {
+    let pos = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    if cfg!(target_os = "macos") {
+        let scale = window.scale_factor().map_err(|error| error.to_string())?.max(0.01);
+        Ok(RectF64 {
+            x: f64::from(pos.x) / scale,
+            y: f64::from(pos.y) / scale,
+            width: f64::from(size.width) / scale,
+            height: f64::from(size.height) / scale,
+        })
+    } else {
+        Ok(RectF64 {
+            x: f64::from(pos.x),
+            y: f64::from(pos.y),
+            width: f64::from(size.width),
+            height: f64::from(size.height),
+        })
+    }
+}
+
+fn resolve_window_monitor(
+    window: &tauri::WebviewWindow,
+    anchor_side: Option<&str>,
+) -> Result<(tauri::Monitor, RectF64), String> {
+    let win_rect = window_unified_rect(window)?;
+    let monitors = window.available_monitors().map_err(|error| error.to_string())?;
+    let monitor_rects: Vec<RectF64> = monitors.iter().map(monitor_unified_rect).collect();
+    if let Some(index) = select_monitor_index(&monitor_rects, win_rect, anchor_side) {
+        if let Some(monitor) = monitors.into_iter().nth(index) {
+            return Ok((monitor, win_rect));
+        }
+    }
+    let fallback = window
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .or(window.primary_monitor().map_err(|error| error.to_string())?)
+        .ok_or_else(|| "no monitor is available".to_string())?;
+    Ok((fallback, win_rect))
+}
+
+fn apply_monitor_bounds(
+    window: &tauri::WebviewWindow,
+    bounds: RectF64,
+    scale_factor: f64,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = scale_factor;
+        window
+            .set_size(tauri::LogicalSize::new(bounds.width, bounds.height))
+            .map_err(|error| error.to_string())?;
+        window
+            .set_position(tauri::LogicalPosition::new(bounds.x, bounds.y))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        apply_window_rect_and_scale_windows(
+            window,
+            bounds.x.round() as i32,
+            bounds.y.round() as i32,
+            bounds.width.round().max(1.0) as u32,
+            bounds.height.round().max(1.0) as u32,
+            scale_factor,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = scale_factor;
+        window
+            .set_position(tauri::PhysicalPosition::new(
+                bounds.x.round() as i32,
+                bounds.y.round() as i32,
+            ))
+            .map_err(|error| error.to_string())?;
+        window
+            .set_size(tauri::PhysicalSize::new(
+                bounds.width.round().max(1.0) as u32,
+                bounds.height.round().max(1.0) as u32,
+            ))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn placement_for_monitor(monitor: &tauri::Monitor, side: &str) -> DockPlacement {
+    let scale_factor = monitor.scale_factor().max(0.01);
+    let screen_height = f64::from(monitor.size().height) / scale_factor;
+    DockPlacement {
+        side: side.to_string(),
+        screen_height,
+        scale_factor,
+    }
+}
+
+/// Place the Dock on the primary monitor before it is first shown at startup.
+pub(crate) fn place_initial_dock(
+    window: &tauri::WebviewWindow,
+    anchor_side: &str,
+    logical_width: f64,
+    logical_height: f64,
+) -> Result<(), String> {
+    let monitor = window
+        .primary_monitor()
+        .map_err(|error| error.to_string())?
+        .or(window.current_monitor().map_err(|error| error.to_string())?)
+        .ok_or_else(|| "no monitor is available".to_string())?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let bounds = expanded_dock_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        anchor_side,
+        logical_width,
+        logical_height,
+    );
+    apply_monitor_bounds(window, bounds, scale)
+}
+
+/// Resize and edge-snap the Dock as one native operation on its current monitor.
+/// Doing position + size atomically prevents a right-edge Dock on a left monitor
+/// from transiently expanding into the neighbouring monitor and triggering a
+/// cross-monitor DPI jump, while keeping WebView2's RasterizationScale in lockstep.
 #[tauri::command]
 pub fn resize_and_snap_dock(
     window: tauri::WebviewWindow,
     anchor_side: String,
     logical_width: f64,
     logical_height: f64,
-) -> Result<(), String> {
+) -> Result<DockPlacement, String> {
     resize_and_snap_dock_impl(&window, &anchor_side, logical_width, logical_height)
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn resize_and_snap_dock_impl(
     window: &tauri::WebviewWindow,
     anchor_side: &str,
     logical_width: f64,
     logical_height: f64,
-) -> Result<(), String> {
-    // A not-yet-visible Dock has no reliable current scale factor. Fall back
-    // to the primary monitor so first-launch placement cannot land off-screen.
-    let monitor = window
-        .current_monitor()
-        .map_err(|error| error.to_string())?
-        .or(window.primary_monitor().map_err(|error| error.to_string())?)
-        .ok_or_else(|| "no monitor is available".to_string())?;
-    let monitor_position = monitor.position();
-    let monitor_size = monitor.size();
-    let (x, y) = dock_target_position(
-        monitor_position.x,
-        monitor_position.y,
-        monitor_size.width,
-        monitor_size.height,
-        monitor.scale_factor(),
+) -> Result<DockPlacement, String> {
+    let (monitor, _) = resolve_window_monitor(window, Some(anchor_side))?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let bounds = expanded_dock_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        anchor_side,
         logical_width,
         logical_height,
-        anchor_side,
     );
-
-    window
-        .set_size(tauri::LogicalSize::new(logical_width, logical_height))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_position(tauri::LogicalPosition::new(x, y))
-        .map_err(|error| error.to_string())
+    apply_monitor_bounds(window, bounds, scale)?;
+    Ok(placement_for_monitor(&monitor, anchor_side))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn resize_and_snap_dock_impl(
-    _window: &tauri::WebviewWindow,
-    _anchor_side: &str,
-    _logical_width: f64,
-    _logical_height: f64,
-) -> Result<(), String> {
-    Err("resize_and_snap_dock is only available on macOS".to_string())
+#[tauri::command]
+pub fn collapse_dock_window(
+    window: tauri::WebviewWindow,
+    anchor_side: String,
+    logical_size: f64,
+    anchor_offset_y: Option<f64>,
+) -> Result<DockPlacement, String> {
+    let (monitor, win_rect) = resolve_window_monitor(&window, Some(&anchor_side))?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let bounds = collapsed_dock_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        win_rect.y,
+        win_rect.height,
+        &anchor_side,
+        logical_size,
+        anchor_offset_y,
+    );
+    apply_monitor_bounds(&window, bounds, scale)?;
+    Ok(placement_for_monitor(&monitor, &anchor_side))
+}
+
+#[tauri::command]
+pub fn snap_collapsed_dock(
+    window: tauri::WebviewWindow,
+    logical_size: f64,
+) -> Result<DockPlacement, String> {
+    let (monitor, win_rect) = resolve_window_monitor(&window, None)?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let (side, bounds) = snapped_collapsed_dock_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        win_rect,
+        logical_size,
+    );
+    apply_monitor_bounds(&window, bounds, scale)?;
+    Ok(placement_for_monitor(&monitor, side))
+}
+
+#[tauri::command]
+pub fn start_dock_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    if !primary_mouse_button_pressed_impl() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return crate::macos_dock::start_drag(&window);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.start_dragging().map_err(|error| error.to_string())
+    }
 }
 
 #[tauri::command]
@@ -320,38 +687,21 @@ pub fn show_dock_panel(
         .get_webview_window("dock-panel")
         .ok_or_else(|| "dock panel window is unavailable".to_string())?;
     let panel_was_visible = panel.is_visible().map_err(|error| error.to_string())?;
-    let rail_position = window.outer_position().map_err(|error| error.to_string())?;
-    let panel_size = panel.outer_size().map_err(|error| error.to_string())?;
-    let monitor = window
-        .current_monitor()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "current monitor is unavailable".to_string())?;
-    let monitor_position = monitor.position();
-    let monitor_size = monitor.size();
-    let staged_width = (536.0 * monitor.scale_factor()).round() as u32;
+    let (monitor, rail_rect) = resolve_window_monitor(&window, Some(&anchor_side))?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let bounds = dock_panel_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        rail_rect.y,
+        rail_rect.height,
+        &anchor_side,
+    );
 
-    // The temporary wide window reaches the physical screen edge, allowing
-    // the paper to enter from behind the Dock and stop beside it.
-    let x = if anchor_side == "left" {
-        monitor_position.x
-    } else {
-        monitor_position.x + monitor_size.width as i32 - staged_width as i32
-    };
     enforce_frameless_panel(&panel)?;
-    if panel_size.width != staged_width {
-        panel
-            .set_size(tauri::PhysicalSize::new(staged_width, panel_size.height))
-            .map_err(|error| error.to_string())?;
-    }
-    let y = (rail_position.y + window.outer_size().map_err(|error| error.to_string())?.height as i32 / 2
-        - panel_size.height as i32 / 2)
-        .clamp(monitor_position.y, monitor_position.y + monitor_size.height.saturating_sub(panel_size.height) as i32);
-    let target_position = tauri::PhysicalPosition::new(x, y);
-    if panel.outer_position().map_err(|error| error.to_string())? != target_position {
-        panel
-            .set_position(target_position)
-            .map_err(|error| error.to_string())?;
-    }
+    apply_monitor_bounds(&panel, bounds, scale)?;
     enforce_frameless_panel(&panel)?;
     set_panel_dock_passthrough(&panel, &anchor_side, false)?;
     if !panel_was_visible {
@@ -598,6 +948,162 @@ fn hide_native_window_border(_panel: &tauri::WebviewWindow) -> Result<(), String
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn native_window_scale_factor(window: &tauri::WebviewWindow) -> Result<f64, String> {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+    }
+
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi > 0 {
+        Ok(f64::from(dpi) / 96.0)
+    } else {
+        window.scale_factor().map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_window_rect_and_scale_windows(
+    window: &tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            window: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowRect(window: Hwnd, rect: *mut WinRect) -> i32;
+    }
+
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
+    let w = width as i32;
+    let h = height as i32;
+    let expected = WinRect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let mut geometry_changed = false;
+    unsafe {
+        let mut actual = WinRect::default();
+        if GetWindowRect(hwnd, &mut actual) == 0 || actual != expected {
+            geometry_changed = true;
+            if SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) == 0
+            {
+                return Err("failed to position and size window".to_string());
+            }
+            // A cross-monitor move dispatches WM_DPICHANGED synchronously inside
+            // SetWindowPos, where tao applies Windows' suggested_rect. Re-assert
+            // the exact edge-flush rect now that the HWND owns the target DPI.
+            if GetWindowRect(hwnd, &mut actual) != 0 && actual != expected {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    sync_webview_scale_and_bounds_windows(window, w, h, scale_factor, geometry_changed)
+}
+
+#[cfg(target_os = "windows")]
+fn sync_webview_scale_and_bounds_windows(
+    window: &tauri::WebviewWindow,
+    width: i32,
+    height: i32,
+    scale_factor: f64,
+    geometry_changed: bool,
+) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3;
+    use windows::Win32::Foundation::RECT;
+    use windows_core::Interface;
+
+    window
+        .with_webview(move |webview| {
+            let controller = webview.controller();
+            unsafe {
+                let mut scale_mismatch = false;
+                if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+                    let mut current = 0.0;
+                    if controller3.RasterizationScale(&mut current).is_ok()
+                        && (current - scale_factor).abs() > 0.001
+                    {
+                        scale_mismatch = true;
+                    }
+                }
+                if geometry_changed || scale_mismatch {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+                if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+                    let mut current = 0.0;
+                    if controller3.RasterizationScale(&mut current).is_ok()
+                        && (current - scale_factor).abs() > 0.001
+                    {
+                        let _ = controller3.SetRasterizationScale(scale_factor);
+                        let _ = controller3.SetShouldDetectMonitorScaleChanges(true);
+                    }
+                }
+                let mut current_bounds = RECT::default();
+                let target_bounds = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                if scale_mismatch
+                    || controller.Bounds(&mut current_bounds).is_err()
+                    || current_bounds != target_bounds
+                {
+                    let _ = controller.SetBounds(target_bounds);
+                }
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "windows")]
 fn set_panel_dock_passthrough(
     panel: &tauri::WebviewWindow,
     anchor_side: &str,
@@ -621,7 +1127,7 @@ fn set_panel_dock_passthrough(
 
     let hwnd = panel.hwnd().map_err(|error| error.to_string())?.0;
     let size = panel.outer_size().map_err(|error| error.to_string())?;
-    let scale_factor = panel.scale_factor().map_err(|error| error.to_string())?;
+    let scale_factor = native_window_scale_factor(panel)?;
     // The dock rail width follows the user's "Dock size" setting, so the
     // passthrough strip is sized from the live dock window instead of a constant.
     let dock_clearance: i32 = panel
@@ -766,36 +1272,78 @@ mod settings_tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn dock_target_stays_flush_for_every_width_side_and_scale() {
-        for scale in [1.0, 2.0] {
-            for width in [88.0, 104.0, 120.0] {
-                let left = dock_target_position(
-                    (40.0 * scale) as i32,
-                    (-20.0 * scale) as i32,
-                    (1280.0 * scale) as u32,
-                    (720.0 * scale) as u32,
-                    scale,
-                    width,
-                    360.0,
-                    "left",
-                );
-                let right = dock_target_position(
-                    (40.0 * scale) as i32,
-                    (-20.0 * scale) as i32,
-                    (1280.0 * scale) as u32,
-                    (720.0 * scale) as u32,
-                    scale,
-                    width,
-                    360.0,
-                    "right",
-                );
-                assert_eq!(left, (40.0, 160.0));
-                assert_eq!(right.0 + width, 1320.0);
-                assert_eq!(right.1, 160.0);
-            }
+    fn dock_bounds_stay_flush_for_every_width_side_and_scale() {
+        let logical_mon = RectF64 { x: 40.0, y: -20.0, width: 1280.0, height: 720.0 };
+        for width in [88.0, 104.0, 120.0] {
+            let left = expanded_dock_bounds(logical_mon, 1.0, false, "left", width, 360.0);
+            let right = expanded_dock_bounds(logical_mon, 1.0, false, "right", width, 360.0);
+            assert_eq!((left.x, left.y), (40.0, 160.0));
+            assert_eq!(right.x + right.width, 1320.0);
+            assert_eq!(right.y, 160.0);
         }
+
+        for scale in [1.0, 1.5, 2.0] {
+            let phys_mon = RectF64 {
+                x: 2560.0,
+                y: 0.0,
+                width: 1920.0 * scale,
+                height: 1080.0 * scale,
+            };
+            let right = expanded_dock_bounds(phys_mon, scale, true, "right", 104.0, 650.0);
+            assert_eq!(right.width, (104.0 * scale).round());
+            assert_eq!(right.height, (650.0 * scale).round());
+            assert_eq!(right.x + right.width, phys_mon.x + phys_mon.width);
+        }
+    }
+
+    #[test]
+    fn collapsing_and_expanding_on_left_monitor_right_edge_never_jumps_to_right_monitor() {
+        // Left: 2560x1600 @ 150%; Right: 1920x1080 @ 100% sharing x = 2560.
+        let monitors = [
+            RectF64 { x: 0.0, y: 0.0, width: 2560.0, height: 1600.0 },
+            RectF64 { x: 2560.0, y: 0.0, width: 1920.0, height: 1080.0 },
+        ];
+        let expanded = expanded_dock_bounds(monitors[0], 1.5, true, "right", 104.0, 650.0);
+        assert_eq!((expanded.x, expanded.width), (2404.0, 156.0));
+        assert_eq!(select_monitor_index(&monitors, expanded, Some("right")), Some(0));
+
+        let collapsed = collapsed_dock_bounds(
+            monitors[0],
+            1.5,
+            true,
+            expanded.y,
+            expanded.height,
+            "right",
+            40.0,
+            Some(23.0),
+        );
+        assert_eq!((collapsed.x, collapsed.width, collapsed.height), (2500.0, 60.0, 60.0));
+        // Flush with x = 2560, yet 100% inside monitor 0: must never resolve to monitor 1.
+        assert_eq!(select_monitor_index(&monitors, collapsed, Some("right")), Some(0));
+
+        let restored = expanded_dock_bounds(monitors[0], 1.5, true, "right", 104.0, 650.0);
+        assert_eq!(restored, expanded);
+        assert_eq!(select_monitor_index(&monitors, restored, Some("right")), Some(0));
+    }
+
+    #[test]
+    fn dragged_collapsed_dock_snaps_and_scales_to_destination_monitor() {
+        let monitors = [
+            RectF64 { x: 0.0, y: 0.0, width: 2560.0, height: 1600.0 },
+            RectF64 { x: 2560.0, y: 0.0, width: 1920.0, height: 1080.0 },
+        ];
+        // Dragged a 40x40 (100% DPI) icon from monitor 1 onto monitor 0 (150% DPI) near its right half.
+        let dropped = RectF64 { x: 2200.0, y: -30.0, width: 40.0, height: 40.0 };
+        let idx = select_monitor_index(&monitors, dropped, None).unwrap();
+        assert_eq!(idx, 0);
+        let (side, snapped) = snapped_collapsed_dock_bounds(monitors[idx], 1.5, true, dropped, 40.0);
+        assert_eq!(side, "right");
+        assert_eq!(snapped, RectF64 { x: 2500.0, y: 0.0, width: 60.0, height: 60.0 });
+
+        // Panel staged beside the expanded rail on monitor 1 uses monitor 1's 1.0x height (720), not monitor 0's 1080.
+        let panel = dock_panel_bounds(monitors[1], 1.0, true, 215.0, 650.0, "left");
+        assert_eq!(panel, RectF64 { x: 2560.0, y: 180.0, width: 536.0, height: 720.0 });
     }
 
     #[test]

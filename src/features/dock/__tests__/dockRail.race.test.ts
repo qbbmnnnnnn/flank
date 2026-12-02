@@ -417,6 +417,125 @@ describe("Dock rail: collapse and expand", () => {
     await quiesce(600);
     expect(bridge.window("dock").position.x).toBe(0);
   });
+
+  it("collapsing and expanding on the left monitor's right edge stays on the left monitor", async () => {
+    // Left monitor: 2560x1600 @ 150% (x: 0..2560); Right monitor: 1920x1080 @ 100% (x: 2560..4480).
+    bridge.monitors = [
+      { position: { x: 0, y: 0 }, size: { width: 2560, height: 1600 }, scaleFactor: 1.5 },
+      { position: { x: 2560, y: 0 }, size: { width: 1920, height: 1080 }, scaleFactor: 1 },
+    ];
+    const dock = bridge.window("dock");
+    dock.scale = 1.5;
+    dock.position = { x: 2560 - 156, y: 312 };
+    dock.size = { width: 156, height: 975 };
+
+    const rail = await mountWithNotes("a", "b", "c");
+    await quiesce(400);
+    expect(dock.position.x + dock.size.width).toBe(2560);
+
+    await collapseButton(rail).trigger("click");
+    await quiesce(900);
+    expect(dock.size).toEqual({ width: 60, height: 60 });
+    expect(dock.position.x).toBe(2500);
+
+    await launcher(rail).trigger("keydown", { key: "Enter" });
+    await quiesce(1200);
+    expect(dock.scale).toBe(1.5);
+    expect(dock.size.width).toBe(156);
+    expect(dock.position.x).toBe(2560 - 156);
+    expect(rail.find(".dock-rail").isVisible()).toBe(true);
+  });
+
+  it("scales UI metrics and window size immediately when dragged from a low-DPI monitor to a high-DPI monitor and back", async () => {
+    // Monitor 0 (left, high-res 2560x1600 @ 150%, regular height 1066.7px)
+    // Monitor 1 (right, low-res 1366x768 @ 100%, compact height 768px <= 800px)
+    bridge.monitors = [
+      { position: { x: 0, y: 0 }, size: { width: 2560, height: 1600 }, scaleFactor: 1.5 },
+      { position: { x: 2560, y: 0 }, size: { width: 1366, height: 768 }, scaleFactor: 1 },
+    ];
+    const dock = bridge.window("dock");
+    dock.scale = 1;
+    dock.position = { x: 2560 + 1366 - 104, y: 90 };
+    dock.size = { width: 104, height: 588 };
+
+    const rail = await mountWithNotes("a", "b");
+    await quiesce(400);
+    expect(rail.classes()).toContain("screen-compact");
+    expect(rail.attributes("style")).toContain("--title-size: 14px");
+
+    await collapseButton(rail).trigger("click");
+    await quiesce(900);
+    expect(dock.size).toEqual({ width: 40, height: 40 });
+
+    // Drag collapsed launcher onto left monitor (near its left edge) and release.
+    bridge.primaryPressed = true;
+    bridge.onStartDrag = (win) => {
+      win.position = { x: 48, y: 420 };
+      setTimeout(() => {
+        bridge.primaryPressed = false;
+      }, 40);
+    };
+    await launcher(rail).trigger("pointerdown");
+    await quiesce(900);
+
+    expect(dock.scale).toBe(1.5);
+    expect(dock.size).toEqual({ width: 60, height: 60 });
+    expect(dock.position.x).toBe(0);
+    expect(bridge.settings.dockSide).toBe("left");
+    expect(rail.classes()).not.toContain("screen-compact");
+    expect(rail.attributes("style")).toContain("--title-size: 16px");
+
+    // Click (no movement) to expand on the high-DPI monitor: immediately 156px wide without touching Settings.
+    bridge.primaryPressed = false;
+    bridge.onStartDrag = undefined;
+    await launcher(rail).trigger("pointerdown");
+    await quiesce(1200);
+    expect(dock.scale).toBe(1.5);
+    expect(dock.size.width).toBe(156);
+    expect(dock.position.x).toBe(0);
+    expect(rail.find(".dock-rail").isVisible()).toBe(true);
+
+    // Collapse again and drag back to the low-DPI compact monitor: scales back to 104px & compact 14px title.
+    await collapseButton(rail).trigger("click");
+    await quiesce(900);
+    bridge.primaryPressed = true;
+    bridge.onStartDrag = (win) => {
+      win.position = { x: 2560 + 1300, y: 200 };
+      setTimeout(() => {
+        bridge.primaryPressed = false;
+      }, 40);
+    };
+    await launcher(rail).trigger("pointerdown");
+    await quiesce(900);
+    expect(dock.scale).toBe(1);
+    expect(dock.size).toEqual({ width: 40, height: 40 });
+    expect(dock.position.x).toBe(2560 + 1366 - 40);
+    expect(bridge.settings.dockSide).toBe("right");
+    expect(rail.classes()).toContain("screen-compact");
+    expect(rail.attributes("style")).toContain("--title-size: 14px");
+
+    bridge.primaryPressed = false;
+    bridge.onStartDrag = undefined;
+    await launcher(rail).trigger("pointerdown");
+    await quiesce(1200);
+    expect(dock.size.width).toBe(104);
+    expect(dock.position.x).toBe(2560 + 1366 - 104);
+  });
+
+  it("flushes a deferred scale change that arrives mid-collapse or mid-expand", async () => {
+    bridge.monitors = [
+      { position: { x: 0, y: 0 }, size: { width: 2560, height: 1440 }, scaleFactor: 1 },
+    ];
+    const dock = bridge.window("dock");
+    const rail = await mountWithNotes("a", "b");
+    await collapseButton(rail).trigger("click");
+    await advance(80);
+    // Monitor DPI switches to 150% while collapse animation is still running.
+    bridge.monitors[0].scaleFactor = 1.5;
+    dock.triggerScaleChange(1.5);
+    await quiesce(900);
+    expect(dock.size).toEqual({ width: 60, height: 60 });
+  });
 });
 
 describe("Dock rail: settings storms", () => {

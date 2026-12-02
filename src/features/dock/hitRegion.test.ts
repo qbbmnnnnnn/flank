@@ -132,4 +132,26 @@ describe("observeDockHitRegion interaction & retract lifecycle", () => {
     await flushPromises();
     expect(lastRegions()).toEqual(idle);
   });
+
+  it("re-measures physical regions immediately when devicePixelRatio changes across monitors", async () => {
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: (_event: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_event: string, cb: () => void) => listeners.delete(cb),
+    }));
+
+    controller = observeDockHitRegion(root);
+    await vi.advanceTimersByTimeAsync(20);
+    await flushPromises();
+    expect(lastRegions()[0]).toMatchObject({ left: 62, right: 104 });
+
+    // Cross from 100% monitor to 150% monitor while CSS box stays 104px wide.
+    Object.defineProperty(window, "devicePixelRatio", { value: 1.5, configurable: true });
+    for (const notify of [...listeners]) notify();
+    await vi.advanceTimersByTimeAsync(20);
+    await flushPromises();
+    expect(lastRegions()[0]).toMatchObject({ left: 93, right: 156 });
+  });
 });
