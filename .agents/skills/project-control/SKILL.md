@@ -86,13 +86,19 @@ Select the track matching project nature (recorded as `track` and `phase` in `.d
 
 ## 6. Routing & Change Dispatch
 
-| Need | Target Skill |
-|---|---|
-| Product scope, user flows, MVP line, observable acceptance | `product-planning` |
-| Stack selection, `I00` skeleton, takeover audit, cross-module mechanisms, spikes | `engineering-foundation` |
-| End-to-end slice implementation (DB + API + UI + tests), bug fixes, Stage 2 UI restyle | `feature-development` |
-| Stage 1 Ardot layout/visual redesign, standalone pure-UI design, or URL visual+motion replication | `ui-design` |
-| Iteration close verification, Stage 2 UI audit, hard bug repro, pre-release check | `verification-acceptance` |
+| Need | Target Skill | Execution Mode (Main vs. Subagent) |
+|---|---|---|
+| Product scope, user flows, MVP line, observable acceptance | `product-planning` | **Main Agent only** (direct ≤1-round user alignment; never delegate) |
+| Stack selection, `I00` skeleton, takeover audit, cross-module mechanisms, spikes | `engineering-foundation` | **Main Agent** for `I00` & decisions; delegate heavy brownfield probes, cross-module audits, or `$TEMP` spikes to **`auditor`** (read-only) |
+| End-to-end slice implementation (DB + API + UI + tests), bug fixes, Stage 2 UI restyle | `feature-development` | **Main Agent** by default (single slice, `U0/U1`, bug fixes, shared contracts); spawn **`slice-worker`** (`share`/`branch`) **only** for ≥2 slices with strictly disjoint file write sets |
+| Stage 1 Ardot layout/visual redesign, standalone pure-UI design, or URL visual+motion replication | `ui-design` | **Main Agent** for Round 1 style-card selection & user gates; delegate Round 2 Ardot builds, Mode B URL probes, Mode C continuation, and Standalone builds to **`ui-designer`** |
+| Iteration close verification, Stage 2 UI audit, hard bug repro, pre-release check | `verification-acceptance` | Delegate to **`verifier`** (strictly read-only black-box session; pair with `browser` subagent when interactive WebView inspection is required) |
+
+### Subagent Handshake Contract (`.agents/agents/` & `.codebuddy/agents/`)
+- **Single-Writer Ledger Rule**: **Only the Main Agent** may write `PROGRESS.md`, `.devflow/{STATE,BACKLOG,LOG}.md`, and `AGENTS.md`. Subagents never mutate ledgers and never invoke peer subagents directly.
+- **Pointer-Only Briefs**: Dispatch briefs pass (1) concrete objective, (2) exact file pointers (`AGENTS.md`, active `STATE.md` slice, `docs/specs.md`, `docs/ui/design-spec.md`), (3) permitted write paths (if any), and (4) observable DoD — never paste full chat history.
+- **Compact Structured Returns**: Subagents absorb heavy logs/screenshots/MCP ops in their own context and return a <45-line structured summary (commands + counts, artifact paths, blockers with repro, candidate pitfalls).
+- **Graceful Fallback**: If a host harness does not support subagents in the current session, execute the target `SKILL.md` in-process under the exact same boundaries.
 
 ### Ongoing Iteration Triage (Zero File Sprawl & Continuation Lock)
 - **New Features (3 Sizes — once `docs/ui/design-spec.md` is `confirmed`, NEVER re-run Round 1 style exploration)**:
