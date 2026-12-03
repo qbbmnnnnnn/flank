@@ -303,7 +303,8 @@ async function invokeTauri<T>(command: string, args?: Record<string, unknown>): 
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<T>(command, args);
-  } catch {
+  } catch (error) {
+    console.error(`Flank Dock command failed: ${command}`, error);
     return null;
   }
 }

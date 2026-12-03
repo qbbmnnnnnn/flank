@@ -554,6 +554,22 @@ fn window_unified_rect(window: &tauri::WebviewWindow) -> Result<RectF64, String>
     }
 }
 
+/// Return the top-left of the WebView content rather than the outer HWND.
+///
+/// Pin requests provide `getBoundingClientRect()` coordinates, whose origin is
+/// the WebView client area. Using `outer_position()` here is normally harmless
+/// for a frameless window, but becomes a visible offset when tao/Windows briefly
+/// retains a caption or border while a dynamic window is being created.
+fn window_content_origin_unified(window: &tauri::WebviewWindow) -> Result<(f64, f64), String> {
+    let pos = window.inner_position().map_err(|error| error.to_string())?;
+    if cfg!(target_os = "macos") {
+        let scale = window.scale_factor().map_err(|error| error.to_string())?.max(0.01);
+        Ok((f64::from(pos.x) / scale, f64::from(pos.y) / scale))
+    } else {
+        Ok((f64::from(pos.x), f64::from(pos.y)))
+    }
+}
+
 fn resolve_window_monitor(
     window: &tauri::WebviewWindow,
     anchor_side: Option<&str>,
@@ -881,6 +897,32 @@ pub(crate) fn hide_all_pinned_note_windows_impl(app: &tauri::AppHandle) -> Resul
     Ok(hidden)
 }
 
+async fn configure_pinned_window_on_main_thread(
+    window: tauri::WebviewWindow,
+    bounds: RectF64,
+    scale: f64,
+    install_subclass: bool,
+) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let result = (|| {
+                if install_subclass {
+                    install_frameless_dock_window(&target)?;
+                } else {
+                    enforce_frameless_window(&target)?;
+                }
+                apply_monitor_bounds(&target, bounds, scale)?;
+                enforce_frameless_window(&target)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    rx.await
+        .map_err(|_| "main thread dropped pinned window setup".to_string())?
+}
+
 #[tauri::command]
 pub async fn open_pinned_note_window(
     app: tauri::AppHandle,
@@ -902,7 +944,8 @@ pub async fn open_pinned_note_window(
         .get_webview_window("dock-panel")
         .or_else(|| app.get_webview_window("dock"))
         .ok_or_else(|| "dock window is unavailable".to_string())?;
-    let (monitor, ref_rect) = resolve_window_monitor(&reference, Some(safe_side))?;
+    let (monitor, _) = resolve_window_monitor(&reference, Some(safe_side))?;
+    let (reference_x, reference_y) = window_content_origin_unified(&reference)?;
     let scale = monitor.scale_factor().max(0.01);
     let mon_rect = monitor_unified_rect(&monitor);
     let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
@@ -922,8 +965,8 @@ pub async fn open_pinned_note_window(
         mon_rect,
         unit_scale,
         !cfg!(target_os = "macos"),
-        ref_rect.x,
-        ref_rect.y,
+        reference_x,
+        reference_y,
         card_offset_x,
         card_offset_y,
         width,
@@ -933,9 +976,7 @@ pub async fn open_pinned_note_window(
     );
 
     if let Some(existing) = app.get_webview_window(&label) {
-        enforce_frameless_window(&existing)?;
-        apply_monitor_bounds(&existing, bounds, scale)?;
-        enforce_frameless_window(&existing)?;
+        configure_pinned_window_on_main_thread(existing, bounds, scale, false).await?;
         return Ok(label);
     }
 
@@ -965,9 +1006,11 @@ pub async fn open_pinned_note_window(
         builder = builder.accept_first_mouse(true);
     }
     let win = builder.build().map_err(|error| error.to_string())?;
-    install_frameless_dock_window(&win)?;
-    apply_monitor_bounds(&win, bounds, scale)?;
-    enforce_frameless_window(&win)?;
+    // `open_pinned_note_window` runs on a Tokio worker thread (required so
+    // `WebviewWindowBuilder::build` does not deadlock the UI thread). Win32
+    // `SetWindowSubclass` rejects cross-thread calls, so subclass install,
+    // bounds placement, and frameless enforcement must run on the main thread.
+    configure_pinned_window_on_main_thread(win, bounds, scale, true).await?;
     Ok(label)
 }
 
@@ -1163,6 +1206,10 @@ pub(crate) const FRAMELESS_STRIP_STYLE: isize = 0x0080_0000 // WS_BORDER
     | 0x0002_0000 // WS_MINIMIZEBOX
     | 0x0001_0000; // WS_MAXIMIZEBOX
 
+/// Explicit popup style prevents tao from recreating a client-area caption on
+/// dynamically created windows after `decorations(false)` has been applied.
+const FRAMELESS_POPUP_STYLE: isize = 0x8000_0000u32 as isize; // WS_POPUP
+
 /// Win32 extended border style bits that can draw classic non-client edges.
 pub(crate) const FRAMELESS_STRIP_EXSTYLE: isize = 0x0000_0001 // WS_EX_DLGMODALFRAME
     | 0x0000_0100 // WS_EX_WINDOWEDGE
@@ -1177,13 +1224,57 @@ pub(crate) fn strip_frameless_exstyle_bits(ex_style: isize) -> isize {
     ex_style & !FRAMELESS_STRIP_EXSTYLE
 }
 
-/// Install permanent Win32 frameless protection on `dock` and `dock-panel`
-/// before their first `show()` or `SetWindowRgn` call.
+#[cfg(target_os = "windows")]
+fn frameless_style(style: isize) -> isize {
+    strip_frameless_style_bits(style) | FRAMELESS_POPUP_STYLE
+}
+
+#[cfg(target_os = "windows")]
+fn hwnd_owned_by_current_thread(hwnd: *mut std::ffi::c_void) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, process_id: *mut u32) -> u32;
+    }
+
+    unsafe {
+        let owner_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        owner_tid != 0 && owner_tid == GetCurrentThreadId()
+    }
+}
+
+/// Install permanent Win32 frameless protection on `dock`, `dock-panel`, and
+/// `pinned-*` windows before their first `show()` or `SetWindowRgn` call.
+///
+/// `comctl32::SetWindowSubclass` rejects cross-thread calls (`FALSE`), so any
+/// invocation from a Tokio worker thread is marshaled onto the window's GUI
+/// thread automatically.
 #[cfg(target_os = "windows")]
 pub(crate) fn install_frameless_dock_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
-    install_frameless_hwnd(hwnd)?;
-    enforce_frameless_window(window)
+    if hwnd_owned_by_current_thread(hwnd) {
+        install_frameless_hwnd(hwnd)?;
+        return enforce_frameless_window(window);
+    }
+
+    let target = window.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            let result = (|| {
+                let hwnd = target.hwnd().map_err(|error| error.to_string())?.0;
+                install_frameless_hwnd(hwnd)?;
+                enforce_frameless_window(&target)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    rx.recv()
+        .map_err(|_| "main thread dropped frameless window install".to_string())?
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1252,7 +1343,7 @@ fn install_frameless_hwnd(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
                 let ss = &mut *(lparam as *mut StyleStruct);
                 match wparam as i32 {
                     GWL_STYLE => {
-                        ss.style_new = strip_frameless_style_bits(ss.style_new as isize) as u32;
+                        ss.style_new = frameless_style(ss.style_new as isize) as u32;
                         return 0;
                     }
                     GWL_EXSTYLE => {
@@ -1318,29 +1409,27 @@ fn enforce_frameless_hwnd(hwnd: *mut std::ffi::c_void) {
 
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let frameless_style = strip_frameless_style_bits(style);
+        let frameless_style = frameless_style(style);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frameless_ex_style = strip_frameless_exstyle_bits(ex_style);
-        let mut changed = false;
         if frameless_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, frameless_style);
-            changed = true;
         }
         if frameless_ex_style != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, frameless_ex_style);
-            changed = true;
         }
-        if changed {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+        // Always send FRAMECHANGED. A dynamic WebView can already report the
+        // stripped bits while retaining a stale non-client layout from the
+        // creation phase; the frame change flushes that cached caption offset.
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -1907,6 +1996,19 @@ mod settings_tests {
                 std::ptr::null_mut(),
             );
             assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            assert!(hwnd_owned_by_current_thread(hwnd));
+
+            // Guardrail regression check: Win32 `SetWindowSubclass` rejects
+            // cross-thread calls (which is why async commands must marshal
+            // `install_frameless_dock_window` onto the HWND's GUI thread).
+            let raw_hwnd = hwnd as usize;
+            let cross_thread_result = std::thread::spawn(move || {
+                let ptr = raw_hwnd as *mut std::ffi::c_void;
+                (hwnd_owned_by_current_thread(ptr), install_frameless_hwnd(ptr).is_err())
+            })
+            .join()
+            .expect("cross-thread probe panicked");
+            assert_eq!(cross_thread_result, (false, true));
 
             install_frameless_hwnd(hwnd).expect("install_frameless_hwnd should succeed");
             enforce_frameless_hwnd(hwnd);
@@ -1920,6 +2022,7 @@ mod settings_tests {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             assert_eq!(style & FRAMELESS_STRIP_STYLE, 0, "style leaked caption bits: 0x{style:x}");
             assert_eq!(ex_style & FRAMELESS_STRIP_EXSTYLE, 0, "ex_style leaked edge bits: 0x{ex_style:x}");
+            assert_ne!(style & FRAMELESS_POPUP_STYLE, 0, "frameless window lost WS_POPUP");
 
             // Apply a window region and exercise activation/deactivation + WM_NCPAINT.
             let rgn = CreateRectRgn(0, 0, 104, 442);
