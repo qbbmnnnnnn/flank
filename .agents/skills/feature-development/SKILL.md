@@ -20,13 +20,13 @@ Read the active slice in `.devflow/STATE.md` and root `AGENTS.md` (commands, pat
    - Run the full test suite (respecting any pre-existing parked failures noted in `AGENTS.md`); fix anything broken by this slice.
    - **GUI slices**: Check port listeners first (never kill unknown processes), boot the app, and walk the acceptance flow in a real browser across desktop (`1280–1440px`) and mobile (`~375px`) widths.
 5. **Sync Truth & Report (Mandatory Before Every Delivery)**:
-   - Execute `AGENTS.md ## Gatekeeper Protocol`: update `.devflow/STATE.md` (`[x]`, `Unplanned`, or compressed `rework` block + `baseline` hash), `PROGRESS.md` (Chinese), `docs/prd.md` / `docs/specs.md` if contracts changed, and immediately append any ≥2-retry trap or rework lesson to `AGENTS.md ## Pitfalls & Guardrails`.
+   - Execute `AGENTS.md ## Gatekeeper Protocol`: update `.devflow/STATE.md` (`[x]`, `Unplanned`, or compressed `rework` block + `baseline` hash), `docs/PROGRESS.md` (Chinese), `docs/prd.md` / `docs/specs.md` (Chinese with exact technical identifiers) if contracts changed, and immediately append any ≥2-retry trap or rework lesson to `AGENTS.md ## Pitfalls & Guardrails`.
    - Report to the user in Chinese: what changed, runnable entry/steps, tests executed, assumptions made.
 
 ## 2. Two-Phase Frontend Discipline (GUI Projects)
 
-### Phase 1: Functional Prototype (Fast, Clean, Restyle-Ready)
-Goal: **100% working business flows and states, zero premature visual styling**.
+### Phase 1: Functional Prototype (Fast, Clean, Restyle-Ready — When No Confirmed Design Exists Yet)
+Goal: **100% working business flows and states, zero premature visual styling** (Note: If `ui_mode` is `ardot-existing` and `docs/ui/design-spec.md` was already extracted via `ui-design` Mode D from a pre-existing user `.ardot` file, **skip throwaway Phase 1 styling** and build vertical slices directly using the locked `tokens.css`, App Shell geometry, and Phase 2 fidelity rules below).
 - **Semantic CSS Tokens Only**: Reference `tokens.css` variables (`--color-bg`, `--color-surface`, `--color-text`, `--color-text-muted`, `--color-primary`, `--color-border`, `--color-danger`, `--space-1..8`, `--radius-sm/md/lg`, `--font-size-*`) mapped to component library themes. **Never hardcode hex colors or magic pixel spacing.**
 - **Default Component Library**: Use standard library buttons, inputs, tables, dialogs, and icons consistently. Separate data-fetching hooks/services from presentational components so Phase 2 only touches views.
 - **Complete Reachable States**: Every data view implements `loading`, `empty` (with action), and `error` (with retry); forms preserve input on failure and disable duplicate submit while pending. Ensure states are reachable for E2E and Ardot capture.

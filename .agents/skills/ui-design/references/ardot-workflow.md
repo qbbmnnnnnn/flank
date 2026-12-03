@@ -19,10 +19,10 @@ Read once per session via `read_resource` before calling the corresponding tools
 2. **Check three blockers**:
    - **Initial `NO_ADAPTER`** (no `.ardot` file open yet);
    - **Mid-Session `NO_ADAPTER` (`Target adapter not connected` — Background Tab Sleep)**: `mcp-server` bridges to the Ardot renderer over Socket.IO (`ws/adapters`), while Ardot's `KeepAliveCoordinator` holds a Chromium Web Lock **only while a request is actively executing (`inFlight > 0`)** (`conversationActive` stays `false` for external MCP). If the Ardot window is backgrounded/occluded (`document.hidden`) and `>40s` elapses between MCP calls, Chromium throttles renderer timers — dropping the Socket.IO `pingTimeout` (~45s) and freezing `scheduleReconnect` until the window regains visibility (`reconnectOnVisibility`). On mid-session `NO_ADAPTER`, retry once after a `3s` timer; if still disconnected, ask the user in Chinese **simply to bring the Ardot/CoCraft window to the foreground for 1–2s** (triggers `visibilitychange` self-heal with **zero node loss** — no file reload needed);
-   - **Dev Mode Lock (`m=dev` in `fileUrl` or `createFrame` rejected in dev mode)**: While `apply_variables` works in Dev Mode, `batch_edit` (`createFrame`) is blocked (`Calling the plugin API "createFrame" is not allowed in dev mode`).
+   - **Dev Mode Lock (`m=dev` in `fileUrl` or `createFrame` rejected in dev mode)**: While read/inspect/export tools (`fetch_*`, `batch_read`, `capture_layout`, `scan_exportable_resources`, `export_nodes`, `use_dev_mode`, `capture_screenshot`) and `apply_variables` work in Dev Mode, canvas authoring via `batch_edit` (`createFrame`) is blocked (`Calling the plugin API "createFrame" is not allowed in dev mode`). **Exception for Mode D (Existing User Design Intake)**: Because Mode D audits and reverse-extracts specs read-only from the user's `.ardot` file without mutating the canvas, `m=dev` is **not** a blocker unless the user explicitly asks to modify or add frames inside `.ardot`.
    - On initial `NO_ADAPTER` or `m=dev`:
      - **Standalone Mode**: Prompt the user directly in Chinese chat to open a writable `.ardot` file or switch Ardot from「开发模式」to「设计模式」(create zero local files).
-     - **Project Mode**: Do not stall Stage 1 code prototype delivery — update `PROGRESS.md`, set `gate: awaiting-ardot` in `.devflow/STATE.md`, and prompt the user in Chinese to open/unlock `.ardot` (or explicitly waive Ardot).
+     - **Project Mode**: Do not stall Stage 1 code prototype delivery — update `docs/PROGRESS.md`, set `gate: awaiting-ardot` in `.devflow/STATE.md`, and prompt the user in Chinese to open/unlock `.ardot` (or explicitly waive Ardot).
 3. Once writable, call `fetch_editor_state(includeSchema: false, includeGeneralEditInstructions: false)`. In Standalone follow-up turns, inspect `pageList` / `currentPageTopLevelNodes` + `fetch_variables`: if `00 · Design System` and local variables already exist on `01-Design`, engage **Mode C Autonomous Continuation Lock** directly from canvas truth.
 
 ---
@@ -75,7 +75,7 @@ When the user provides a benchmark URL (`https://...`) to replicate its design l
 2. **Zero-Garbage Export Protocol**:
    - **Standalone Mode (Default: Canvas-Only, Zero Repo Files)**: Keep the user's directory untouched. Write temporary validation screenshots to `$TEMP` only. Export PNGs, `tokens.css`, or `design-spec.md` to a workspace folder **only when the user explicitly requests file exports**.
    - **Project Mode (`export_nodes` emits `<nodeId>-<timestamp>` by default — always export to `$TEMP/ardot-export` first, then move/overwrite clean targets)**:
-     - **Round 1 Style Picker**: Reference bundled `.agents/skills/ui-design/assets/styles/s0x-*.png` directly in `PROGRESS.md` (zero Ardot exports, zero `r1-*.png` throwaway files).
+     - **Round 1 Style Picker**: Reference bundled `../.agents/skills/ui-design/assets/styles/s0x-*.png` directly in `docs/PROGRESS.md` (zero Ardot exports, zero `r1-*.png` throwaway files).
      - **Round 2 & Ongoing Exports**:
        - `export_variables(format: "css", pathSeparator: "-")` → `docs/ui/tokens.css`;
        - `00 · Design System` Frame → `docs/ui/screens/00-design-system.png`;
@@ -145,3 +145,20 @@ motion_sandbox: {{`docs/ui/motion-preview.html` | standard-css}}
 <!-- Append 1-line notes here when U1 tweaks modify code directly without redrawing Ardot -->
 - {{none}}
 ```
+
+---
+
+## 6. Pre-Existing User `.ardot` Design Intake & Reverse-Token Bridge (Mode D)
+
+Real-world designer/imported `.ardot` files frequently omit Ardot `Variables`, `00 · Design System` frames, and strict Auto Layout. Never reject or overwrite them, and never leak their project-specific content into skill templates. Execute this lossless read-only bridge:
+
+1. **Reverse-Cluster Inline Styles into `docs/ui/tokens.css`** (when `fetch_variables` returns `variableSets: []`):
+   - Sample `fills`, `strokes`, `effects` (`BACKGROUND_BLUR`, `DROP_SHADOW`, `INNER_SHADOW`), `cornerRadius`, `fontName`, and `fontSize` from the main screens and any designer component/annotation frames via `batch_read`.
+   - Deduplicate near-identical floats (e.g., `1px` vs `1.0001px`, `0.9499` vs `0.95` alpha) and organize into clean `60-30-10` semantic CSS variables (`--color-bg-canvas`, `--color-bg-surface`, `--color-border-subtle`, `--color-primary`, `--color-primary-soft`, `--color-status-*`, `--space-*`, `--radius-*`, `--blur-*`, `--shadow-*`).
+2. **Normalize Layout & Scroll Clipping Rules in `docs/ui/design-spec.md`**:
+   - Run `capture_layout(problemsOnly: true)` on every main screen frame. Designer files using `layout: "none"` or fixed-height sidebars often flag `OUTSIDE_PARENT` on overflowing list/timeline children or include empty spacer frames.
+   - Explicitly document in `design-spec.md`: (a) target shell architecture (e.g., `100vh` 3-column workbench HUD vs. scrolling document), (b) which panels require `overflow-y: auto` + `min-height: 0` instead of `clipsContent` truncation, and (c) minimum supported viewport breakpoints.
+3. **Catch Internal Design Contradictions Before Coding**:
+   - Cross-check component annotation sheets against main screens: flag mismatched status badge/legend colors, placeholder copy (`XXX`), or missing states (`loading / empty / error / disabled`), asking the user once to lock canonical business rules while proposing sensible defaults.
+4. **Hybrid Icon & Asset Extraction**:
+   - Map generic UI chrome icons (search, chevrons, close, calendar, play/pause, upload/export) to `lucide` (`1.75px` or design-matched stroke) for crisp DOM scaling; export bespoke domain markers, Decorative HUD headers, and raster previews via `scan_exportable_resources` + `export_nodes` into `$TEMP` first, then move with semantic names to `public/assets/`.

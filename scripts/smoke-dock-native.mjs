@@ -128,6 +128,7 @@ async function main() {
   const seconds = 16;
   console.log(`Sampling native state for ${seconds}s (screenshots in ${shots}) ...`);
   const sampler = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(root, "scripts", "native", "dock-region-sampler.ps1"), "-ProcessId", String(pid), "-Seconds", String(seconds), "-Out", samplePath, "-Shots", shots, "-ShotEveryMs", "110"], { stdio: "inherit" });
+  const samplerDone = new Promise((resolve) => sampler.once("exit", resolve));
   await sleep(2200);
 
   const phases = [];
@@ -180,7 +181,7 @@ async function main() {
   mark("closed");
   await probeLatency;
   await sleep(Math.max(0, seconds * 1000 - (Date.now() - (phases[0].at - 2200)) + 400));
-  await new Promise((resolve) => sampler.on("exit", resolve));
+  await samplerDone;
   dock.close();
   panel.close();
 
@@ -215,7 +216,9 @@ async function main() {
   const panelFull = samples.filter((row) => row.win === "panel" && row.visible && row.rgn && row.rgn[2] - row.rgn[0] >= 530 && row.rgn[3] - row.rgn[1] >= 680 && row.t > at("settled") - 150 && row.t < at("settled"));
   check(panelFull.length === 0, `panel region tightened after the burst (${panelFull.length} full-window rows right before settling)`);
   const settled = lastRow("panel", at("settled"));
-  check(settled?.visible && Array.isArray(settled.rgn) && settled.rgn[2] - settled.rgn[0] < 500, `panel region at rest is the paper, not the window (${settled?.rgn?.join(",")})`);
+  const settledWinWidth = settled?.rect ? settled.rect[2] - settled.rect[0] : 536;
+  const settledRgnWidth = Array.isArray(settled?.rgn) ? settled.rgn[2] - settled.rgn[0] : Infinity;
+  check(settled?.visible && settledRgnWidth < settledWinWidth * 0.85, `panel region at rest is the paper, not the window (${settled?.rgn?.join(",")} inside ${settledWinWidth}px)`);
   const closed = lastRow("panel", at("closed"));
   check(closed && !closed.visible, "panel window hidden after Escape");
   // Both windows set DWMWA_BORDER_COLOR = NONE (the panel on show, the Dock with
@@ -227,6 +230,8 @@ async function main() {
     ? `no frame ever left a DWM border on either window (${bordered.length} rows)`
     : "DWMWA_BORDER_COLOR is not exposed by this Windows build; border check deferred to screenshots");
   check(swaps <= 2, `at most a couple of transient region reads during swaps (received ${swaps})`);
+  const captioned = samples.filter((row) => row.caption);
+  check(captioned.length === 0, `no frame ever exposed Win32 caption/border styles on either window (${captioned.length} rows)`);
   const dockStyleChanges = new Set(samples.filter((row) => row.win === "dock").map((row) => `${row.caption}`)).size;
   check(dockStyleChanges === 1, `Dock style bits never churned during the burst (${dockStyleChanges} distinct states)`);
   const dockFinal = lastRow("dock", at("closed"));

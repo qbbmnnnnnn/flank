@@ -115,8 +115,8 @@ pub fn set_dock_hit_region(
     let size = window.outer_size().map_err(|error| error.to_string())?;
     let regions = clip_regions(regions, size.width as i32, size.height as i32);
     apply_hit_region(hwnd, &regions, || {
-        if let Err(error) = super::system::hide_window_border(&window) {
-            eprintln!("Flank: could not hide the Dock border: {error}");
+        if let Err(error) = super::system::enforce_frameless_window(&window) {
+            eprintln!("Flank: could not enforce frameless Dock window: {error}");
         }
     })
 }
@@ -144,7 +144,7 @@ pub fn set_dock_panel_hit_region(
         top_chrome_guard,
     );
     apply_hit_region(hwnd, &clipped, || {
-        if let Err(error) = super::system::enforce_panel_frameless(&window) {
+        if let Err(error) = super::system::enforce_frameless_window(&window) {
             eprintln!("Flank: could not re-assert frameless panel: {error}");
         }
     })

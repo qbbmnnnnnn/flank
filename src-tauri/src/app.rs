@@ -309,6 +309,8 @@ pub fn run() {
             if let Some(dock) = app.get_webview_window("dock") {
                 #[cfg(target_os = "macos")]
                 crate::macos_dock::install(&dock)?;
+                crate::commands::system::install_frameless_dock_window(&dock)
+                    .map_err(std::io::Error::other)?;
                 crate::commands::system::place_initial_dock(
                     &dock,
                     &settings.dock_side,
@@ -319,6 +321,11 @@ pub fn run() {
                 if settings.dock_enabled {
                     dock.show()?;
                 }
+            }
+
+            if let Some(panel) = app.get_webview_window("dock-panel") {
+                crate::commands::system::install_frameless_dock_window(&panel)
+                    .map_err(std::io::Error::other)?;
             }
 
             if std::env::args().any(|argument| argument == "--background") {

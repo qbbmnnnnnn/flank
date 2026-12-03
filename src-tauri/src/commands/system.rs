@@ -700,18 +700,20 @@ pub fn show_dock_panel(
         &anchor_side,
     );
 
-    enforce_frameless_panel(&panel)?;
+    enforce_frameless_window(&panel)?;
+    enforce_frameless_window(&window)?;
     apply_monitor_bounds(&panel, bounds, scale)?;
-    enforce_frameless_panel(&panel)?;
+    enforce_frameless_window(&panel)?;
     set_panel_dock_passthrough(&panel, &anchor_side, false)?;
     if !panel_was_visible {
         panel.show().map_err(|error| error.to_string())?;
     }
     panel.set_focus().map_err(|error| error.to_string())?;
-    enforce_frameless_panel(&panel)?;
+    enforce_frameless_window(&panel)?;
     // Keep the Dock above the temporarily overlapping animation window so its
     // hover and click targets work from the very first animation frame.
-    raise_window_without_focus(&window)
+    raise_window_without_focus(&window)?;
+    enforce_frameless_window(&window)
 }
 
 #[tauri::command]
@@ -831,22 +833,145 @@ fn raise_window_without_focus(_window: &tauri::WebviewWindow) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn enforce_panel_frameless(panel: &tauri::WebviewWindow) -> Result<(), String> {
-    enforce_frameless_panel(panel)
+/// Win32 style bits (`WS_CAPTION` = `WS_BORDER | WS_DLGFRAME`, plus sizing/system
+/// menu buttons) that `tao` retains even on `decorations: false` windows and
+/// restores during `show()` / `hide()`. Once `SetWindowRgn` disables DWM
+/// non-client rendering, leaving any of these bits set lets `DefWindowProcW`
+/// paint classic `[□][✕]` caption chrome onto the HWND redirection surface on
+/// `WM_NCACTIVATE` / `WM_NCPAINT`.
+pub(crate) const FRAMELESS_STRIP_STYLE: isize = 0x0080_0000 // WS_BORDER
+    | 0x0040_0000 // WS_DLGFRAME
+    | 0x0004_0000 // WS_THICKFRAME
+    | 0x0008_0000 // WS_SYSMENU
+    | 0x0002_0000 // WS_MINIMIZEBOX
+    | 0x0001_0000; // WS_MAXIMIZEBOX
+
+/// Win32 extended border style bits that can draw classic non-client edges.
+pub(crate) const FRAMELESS_STRIP_EXSTYLE: isize = 0x0000_0001 // WS_EX_DLGMODALFRAME
+    | 0x0000_0100 // WS_EX_WINDOWEDGE
+    | 0x0000_0200 // WS_EX_CLIENTEDGE
+    | 0x0002_0000; // WS_EX_STATICEDGE
+
+pub(crate) fn strip_frameless_style_bits(style: isize) -> isize {
+    style & !FRAMELESS_STRIP_STYLE
 }
 
-/// Suppress the DWM-drawn border on a window that otherwise keeps tao's
-/// caption style bits (the Dock). Every `SetWindowRgn` with a repaint asks
-/// Windows to reconsider the non-client frame; a `NONE` border colour leaves
-/// nothing for it to draw.
+pub(crate) fn strip_frameless_exstyle_bits(ex_style: isize) -> isize {
+    ex_style & !FRAMELESS_STRIP_EXSTYLE
+}
+
+/// Install permanent Win32 frameless protection on `dock` and `dock-panel`
+/// before their first `show()` or `SetWindowRgn` call.
 #[cfg(target_os = "windows")]
-pub(crate) fn hide_window_border(window: &tauri::WebviewWindow) -> Result<(), String> {
-    hide_native_window_border(window)
+pub(crate) fn install_frameless_dock_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
+    install_frameless_hwnd(hwnd)?;
+    enforce_frameless_window(window)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn install_frameless_dock_window(_window: &tauri::WebviewWindow) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn enforce_frameless_panel(panel: &tauri::WebviewWindow) -> Result<(), String> {
+fn install_frameless_hwnd(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    type SubclassProc = unsafe extern "system" fn(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        ref_data: usize,
+    ) -> isize;
+
+    #[repr(C)]
+    struct StyleStruct {
+        style_old: u32,
+        style_new: u32,
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(
+            hwnd: Hwnd,
+            subclass_proc: SubclassProc,
+            uid_subclass: usize,
+            ref_data: usize,
+        ) -> i32;
+        fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn RemoveWindowSubclass(
+            hwnd: Hwnd,
+            subclass_proc: SubclassProc,
+            uid_subclass: usize,
+        ) -> i32;
+    }
+
+    const FRAMELESS_SUBCLASS_ID: usize = 0x464C_4E4B; // "FLNK"
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
+    unsafe extern "system" fn frameless_subclass_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        _ref_data: usize,
+    ) -> isize {
+        match msg {
+            WM_STYLECHANGING if lparam != 0 => {
+                // Prevent `tao`'s `WindowState::apply_diff` (e.g. during show/hide)
+                // from ever committing caption or border bits back to the HWND.
+                let ss = &mut *(lparam as *mut StyleStruct);
+                match wparam as i32 {
+                    GWL_STYLE => {
+                        ss.style_new = strip_frameless_style_bits(ss.style_new as isize) as u32;
+                        return 0;
+                    }
+                    GWL_EXSTYLE => {
+                        ss.style_new = strip_frameless_exstyle_bits(ss.style_new as isize) as u32;
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => {
+                return 0;
+            }
+            WM_NCACTIVATE => {
+                // Forward to `tao` so it still updates `window_state.set_active`
+                // and emits `onFocusChanged`, while passing `lParam = -1` (Win32
+                // contract instructing `DefWindowProcW` not to repaint NC chrome).
+                return DefSubclassProc(hwnd, msg, wparam, -1isize);
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, frameless_subclass_proc, uid_subclass);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    let ok = unsafe { SetWindowSubclass(hwnd, frameless_subclass_proc, FRAMELESS_SUBCLASS_ID, 0) };
+    if ok == 0 {
+        Err("failed to install frameless window subclass".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enforce_frameless_hwnd(hwnd: *mut std::ffi::c_void) {
     use std::ffi::c_void;
 
     type Hwnd = *mut c_void;
@@ -867,30 +992,28 @@ fn enforce_frameless_panel(panel: &tauri::WebviewWindow) -> Result<(), String> {
     }
 
     const GWL_STYLE: i32 = -16;
-    const WS_BORDER: isize = 0x0080_0000;
-    const WS_DLGFRAME: isize = 0x0040_0000;
-    const WS_THICKFRAME: isize = 0x0004_0000;
-    const WS_SYSMENU: isize = 0x0008_0000;
-    const WS_MINIMIZEBOX: isize = 0x0002_0000;
-    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+    const GWL_EXSTYLE: i32 = -20;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
 
-    let hwnd = panel.hwnd().map_err(|error| error.to_string())?.0;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let frameless_style = style
-            & !(WS_BORDER
-                | WS_DLGFRAME
-                | WS_THICKFRAME
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX);
+        let frameless_style = strip_frameless_style_bits(style);
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let frameless_ex_style = strip_frameless_exstyle_bits(ex_style);
+        let mut changed = false;
         if frameless_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, frameless_style);
+            changed = true;
+        }
+        if frameless_ex_style != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, frameless_ex_style);
+            changed = true;
+        }
+        if changed {
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -902,12 +1025,18 @@ fn enforce_frameless_panel(panel: &tauri::WebviewWindow) -> Result<(), String> {
             );
         }
     }
-    hide_native_window_border(panel)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn enforce_frameless_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
+    enforce_frameless_hwnd(hwnd);
+    hide_native_window_border(window)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn enforce_frameless_panel(panel: &tauri::WebviewWindow) -> Result<(), String> {
-    hide_native_window_border(panel)
+pub(crate) fn enforce_frameless_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    hide_native_window_border(window)
 }
 
 #[cfg(target_os = "windows")]
@@ -1045,6 +1174,7 @@ fn apply_window_rect_and_scale_windows(
             }
         }
     }
+    enforce_frameless_hwnd(hwnd);
     sync_webview_scale_and_bounds_windows(window, w, h, scale_factor, geometry_changed)
 }
 
@@ -1153,7 +1283,7 @@ fn set_panel_dock_passthrough(
 
     // Strip caption styles BEFORE `SetWindowRgn(..., 1)` triggers a synchronous
     // Win32 repaint, then re-confirm afterwards.
-    enforce_frameless_panel(panel)?;
+    enforce_frameless_window(panel)?;
     unsafe {
         // The panel content is vertically centered, so excluding this unused
         // top strip is invisible to the UI while making it impossible for a
@@ -1169,7 +1299,7 @@ fn set_panel_dock_passthrough(
     }
     // Region changes trigger a non-client repaint on Windows. Strip any
     // caption styles WebView2 exposed and suppress the remaining DWM border.
-    enforce_frameless_panel(panel)
+    enforce_frameless_window(panel)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1381,6 +1511,112 @@ mod settings_tests {
         assert_eq!(restored.theme, "dark");
         assert!(restored.launch_at_login);
         assert_eq!(restored.close_behavior, "quit");
+    }
+
+    #[test]
+    fn frameless_bitmasks_strip_caption_and_border_bits_while_preserving_visibility_and_topmost() {
+        // Typical tao undecorated HWND style: WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+        // | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX (0x16CB_0000)
+        // plus WS_THICKFRAME (0x0004_0000).
+        let tao_style: isize = 0x16CF_0000;
+        let stripped = strip_frameless_style_bits(tao_style);
+        assert_eq!(stripped & FRAMELESS_STRIP_STYLE, 0);
+        assert_eq!(stripped, 0x1600_0000);
+
+        // WS_EX_TOPMOST (0x8) | WS_EX_ACCEPTFILES (0x10) | WS_EX_WINDOWEDGE (0x100) | WS_EX_DLGMODALFRAME (0x1)
+        let tao_ex_style: isize = 0x0000_0119;
+        let stripped_ex = strip_frameless_exstyle_bits(tao_ex_style);
+        assert_eq!(stripped_ex & FRAMELESS_STRIP_EXSTYLE, 0);
+        assert_eq!(stripped_ex, 0x0000_0018);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_frameless_subclass_blocks_caption_style_restoration_and_nc_activation_paint() {
+        use std::ffi::c_void;
+
+        type Hwnd = *mut c_void;
+        type Hrgn = *mut c_void;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowExW(
+                ex_style: u32,
+                class_name: *const u16,
+                window_name: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: Hwnd,
+                menu: Hwnd,
+                instance: Hwnd,
+                param: *mut c_void,
+            ) -> Hwnd;
+            fn DestroyWindow(hwnd: Hwnd) -> i32;
+            fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+            fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+            fn SetWindowRgn(hwnd: Hwnd, region: Hrgn, redraw: i32) -> i32;
+            fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        }
+
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Hrgn;
+            fn DeleteObject(object: Hrgn) -> i32;
+        }
+
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        const WM_NCPAINT: u32 = 0x0085;
+        const WM_NCACTIVATE: u32 = 0x0086;
+
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "Flank Dock Test\0".encode_utf16().collect();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0x0000_0100, // WS_EX_WINDOWEDGE
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0x06CB_0000, // WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | MIN/MAX
+                -32000,
+                -32000,
+                104,
+                442,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+
+            install_frameless_hwnd(hwnd).expect("install_frameless_hwnd should succeed");
+            enforce_frameless_hwnd(hwnd);
+
+            // Simulate tao's WindowState::apply_diff re-applying WS_CAPTION/WS_EX_WINDOWEDGE
+            // during show()/hide(). WM_STYLECHANGING must strip them before commit.
+            SetWindowLongPtrW(hwnd, GWL_STYLE, 0x06CB_0000);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, 0x0000_0100);
+
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert_eq!(style & FRAMELESS_STRIP_STYLE, 0, "style leaked caption bits: 0x{style:x}");
+            assert_eq!(ex_style & FRAMELESS_STRIP_EXSTYLE, 0, "ex_style leaked edge bits: 0x{ex_style:x}");
+
+            // Apply a window region and exercise activation/deactivation + WM_NCPAINT.
+            let rgn = CreateRectRgn(0, 0, 104, 442);
+            assert!(!rgn.is_null());
+            if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                DeleteObject(rgn);
+                panic!("SetWindowRgn failed");
+            }
+            assert_eq!(SendMessageW(hwnd, WM_NCPAINT, 1, 0), 0);
+            assert_ne!(SendMessageW(hwnd, WM_NCACTIVATE, 1, 0), 0);
+            assert_ne!(SendMessageW(hwnd, WM_NCACTIVATE, 0, 0), 0);
+
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

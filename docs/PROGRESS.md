@@ -14,13 +14,14 @@
 | Markdown 编辑、排序、Dock 布局 | 有组件或逻辑测试通过；原生 Dock、新建便签后重启恢复待验。 |
 | Windows Dock 空白处点击穿透 | 已在运行中的桌面 Dock 用 Win32 命中测试验证：顶部及内侧留白命中下层窗口，便签边缘命中 Dock，悬停后命中区域随便签伸出。 |
 | 双显示器拖动、混合 DPI 缩放与右边缘收起展开 | **本次已完成修复**：① 统一 `resize_and_snap_dock` / `collapse_dock_window` / `snap_collapsed_dock` / `start_dock_drag`，按重叠面积与贴边锚点解析所属屏幕；② Windows 单次原子 `SetWindowPos` 同步位置与尺寸，消除左屏右边缘收起/展开越界触发 `WM_DPICHANGED` 跳至右屏的问题，并通过 `ICoreWebView2Controller3::SetRasterizationScale` + 命中区域 DPR 监听保证低分屏↔高分屏拖动后字体、UI 布局与点击区域立即按目标屏缩放，无需再切设置页恢复；③ macOS 在 `macos_dock.rs` 捕获真实 `LeftMouseDown` 事件驱动 `performWindowDragWithEvent:` 并统一使用 `LogicalPosition`/`LogicalSize` 支持 Retina/外接双屏拖动（macOS 待实机验证）。 |
+| Windows Dock 点击便签出现原生标题栏残留 | **本次已修复**：为 `dock` 与 `dock-panel` 安装 Win32 无边框子类化（`SetWindowSubclass` 拦截 `WM_STYLECHANGING` 阻止 `tao` 在 `show()`/`hide()` 时恢复 `WS_CAPTION`/`WS_EX_WINDOWEDGE`，拦截 `WM_NCPAINT`/`WM_NCUAHDRAW*`，在 `WM_NCACTIVATE` 透传 `lParam = -1` 保留焦点回调且禁止 `DefWindowProcW` 重绘经典 `[□][✕]`），统一 `set_dock_hit_region`/`show_dock_panel` 无边框校验并关闭配置中的 `maximizable`/`minimizable`；Rust 新增 2 项回归用例（24/24），150% DPI 原生冒烟 13/13 项全部通过（72 帧采样中标题栏样式暴露为 0 帧）。 |
 | Windows 便签弹出框空白处点击穿透 | 已完成：面板窗口区域在静止时只覆盖卡片本身（加 2px 边缘守卫），动画期间按 `devicePixelRatio` 放宽至物理全窗口并保留顶部 `32px * scale` 无边框硬裁剪带（前端 `TOP_CHROME_GUARD` + Rust `clip_regions_with_min_top` 双重防护，`SetWindowRgn` 前后同步移除原生标题栏样式），消除高 DPI 下切换动画截断与偶发闪现系统原生标题栏的问题。 |
 | Windows Dock 切换与悬停动画防截断 | 已修复：`hitRegion.ts` 计入外边缘 `1.14x` 放大、纵向缩放及邻近磁吸联动包络，修正捕获阶段子节点 `pointerleave` 误清悬停态，并在便签缩回时保持 `380ms` 展开区域直至 `340ms` GSAP 动画结束。 |
 | Dock 快速操作健壮性（关闭/重开竞态、拖拽中 reload、双击归档、快速勾选、收起/展开） | 已修复并以三层测试坐实：Vitest 竞态套件 `src/features/dock/__tests__/`（60 项，含固定种子随机压力）、真实浏览器场景 `node scripts/test-browser.mjs`（6/6：悬停扫掠无残留、帧预算 p95 16.7ms、双击归档一次、拖拽排序、收起/展开 ×5）、原生 CDP 冒烟 `node scripts/smoke-dock-native.mjs`（12/12：41 次快速点击下 IPC p95 5.8ms，悬停 1.6s 内区域仅变更 8 次，面板静止区域为纸张 ±2px，关闭后窗口隐藏）。缺陷清单见 `docs/Dock-Panel-Windows-Interaction-Guide.md` §16–§19。 |
 | Dock 功能按钮自动收起（仅默认便签时） | 已修复：原先空列表会强制显示按钮且禁止收起。现与普通便签一致——悬停显示、移开约 1.2 秒收起。浏览器 E2E（含减少动态模式）与桌面原生窗口均验证通过。 |
 | 正文存储 | **发布说明与实现不符**：打包文案称正文加密，当前 SQLite 写入路径直接保存 UTF-8 字节。 |
-| 构建与回归 | 前端生产构建与 `vue-tsc` 通过；Vitest 15/15 个套件通过，149 项通过（新增跨屏混合 DPI 拖动与左屏右边缘收起展开回归用例）；Rust 库测试 22 项通过（新增双屏边界定位与跨屏吸附用例）；浏览器场景 `node scripts/test-browser.mjs` 6/6 通过。 |
-| 桌面启动与 Rust 测试 | 当前 Windows SDK 10.0.22621.0 可用；x64 VS 环境 Rust 库测试 22 项通过，`npm run tauri:dev` 可正常启动。 |
+| 构建与回归 | 前端生产构建与 `vue-tsc` 通过；Vitest 15/15 个套件通过，149 项通过；Rust 库测试 24 项通过（0 警告）；原生 CDP 冒烟 `node scripts/smoke-dock-native.mjs` 在 150% DPI 下 13/13 项通过（72 帧采样，0 帧标题栏样式，42 次快速点击 IPC p95 5.7ms）。 |
+| 桌面启动与 Rust 测试 | 当前 Windows SDK 10.0.22621.0 可用；x64 VS 环境 Rust 库测试 24 项通过，隔离原生冒烟实例实机验证通过。 |
 
 ## 下一步
 推荐保留现有架构和界面，处理正文存储说明与实现的差异，再验收「新建 → 编辑 → 重启后找回」。

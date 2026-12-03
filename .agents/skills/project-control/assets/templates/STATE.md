@@ -1,6 +1,6 @@
 # STATE
 
-baseline: {{git_short_hash_or_none}} | iter: {{I01}} | track: {{two-stage-gui | headless | takeover-A | takeover-B | takeover-C | patch}} | ui_mode: {{ardot | external | none}} | gate: {{none | awaiting-prd | awaiting-ui-direction | awaiting-ui-confirm | awaiting-ardot | blocked:<reason>}} | updated: {{YYYY-MM-DD}}
+baseline: {{git_short_hash_or_none}} | iter: {{I01}} | track: {{two-stage-gui | existing-design-gui | headless | takeover-A | takeover-B | takeover-C | patch}} | ui_mode: {{ardot | ardot-existing | external | none}} | gate: {{none | awaiting-prd | awaiting-ui-direction | awaiting-ui-confirm | awaiting-intake-confirm | awaiting-ardot | blocked:<reason>}} | updated: {{YYYY-MM-DD}}
 
 ## ActiveIteration
 goal: {{Single observable outcome for this iteration}}

@@ -12,7 +12,7 @@ Goal: **Prove in real runtime that what is handed to the user actually works**, 
 
 | Scenario | Core Actions | Where Results Go |
 |---|---|---|
-| **Iteration Close** | Boot app → run full test suite → walk end-to-end user demo & failure paths in real browser/CLI → write runnable demo guide | `PROGRESS.md` (`🚀 快速体验`, Chinese) + `.devflow/STATE.md` / `LOG.md` |
+| **Iteration Close** | Boot app → run full test suite → walk end-to-end user demo & failure paths in real browser/CLI → write runnable demo guide | `docs/PROGRESS.md` (`🚀 快速体验`, Chinese) + `.devflow/STATE.md` / `LOG.md` |
 | **Stage 2 UI Restyle Audit** | Full functional regression + 4-dimension browser audit against `docs/ui/design-spec.md` & `docs/ui/screens/*` | Blockers → `[Fix]` slice in `STATE.md`; minor polish → `BACKLOG.md` |
 | **Hard Bug Reproduction** | Isolate minimal deterministic repro steps, environment conditions, and boundary evidence (never guess fixes) | Active slice / `[Fix]` card in `.devflow/STATE.md` |
 | **Pre-Release Check** | Production `build` + prod-mode boot smoke + clean DB + upgrade migration run + auth/isolation check + `.env.example` completeness | `.devflow/STATE.md` + Chinese readiness report to user |
@@ -27,7 +27,7 @@ Goal: **Prove in real runtime that what is handed to the user actually works**, 
 4. **Strict Triage**:
    - **Blocker** (boot/build failure, broken demo path, failed slice `accept` rule, data loss/leak): Return to `project-control` / `feature-development` as an immediate `[Fix]` slice in `.devflow/STATE.md`, then re-verify.
    - **Non-Blocking** (minor edge visual nit, secondary UX idea, unrelated legacy quirk): Add 1 line to `.devflow/BACKLOG.md` parking lot; **never stall iteration progress**.
-5. **Sync Dashboard & Lessons**: Update `PROGRESS.md` (`🚀 快速体验` in concise Chinese + `🗺️ 功能进展`), refresh `.devflow/STATE.md` `baseline`, and promote any recurring trap to `AGENTS.md ## Pitfalls & Guardrails`.
+5. **Sync Dashboard & Lessons**: Update `docs/PROGRESS.md` (`🚀 快速体验` in concise Chinese + `🗺️ 功能进展`), refresh `.devflow/STATE.md` `baseline`, and promote any recurring trap to `AGENTS.md ## Pitfalls & Guardrails`.
 
 ## 3. Four-Dimension UI Restyle Audit
 

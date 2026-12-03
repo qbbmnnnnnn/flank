@@ -16,8 +16,8 @@ Read [resource-pool.md](references/resource-pool.md) (curated archetypes, `asset
 
 | Context | Trigger Condition | Scope Source | Gate & Output Behavior |
 |---|---|---|---|
-| **Standalone Mode**<br>*(Pure Design — Portable)* | No `.devflow/STATE.md` in workspace, `ui-design` installed alone, OR user asks for **design only** ("只出一份设计稿") | User prompt, brief, or reference URL (ask ≤1 short Chinese question only if core screens are ambiguous; otherwise propose 3–5 core screens in Round 1) | **Zero repo clutter**: Create NO `.devflow/`, `PROGRESS.md`, or `docs/` files unless asked to export. Present previews & pause gates **directly in Chinese chat**; store `00 · Design System` + `Variables` inside `.ardot` as the living source of truth (put `motion-preview.html` in `$TEMP`/scratch unless an export folder is requested). |
-| **Project Mode**<br>*(Stage 1 Prototype Redesign)* | `.devflow/STATE.md` exists and task is part of an active software build | Running Stage 1 prototype routes, actions, fields & `docs/prd.md` (**preserve 100% business capability**) | Export clean files to `docs/ui/{design-spec.md, tokens.css, motion-preview.html, screens/*.png}` + bespoke SVGs to `public/assets/`, and sync gates (`awaiting-ui-direction` / `awaiting-ui-confirm`) in `.devflow/STATE.md` & `PROGRESS.md`. |
+| **Standalone Mode**<br>*(Pure Design — Portable)* | No `.devflow/STATE.md` in workspace, `ui-design` installed alone, OR user asks for **design only** ("只出一份设计稿") | User prompt, brief, or reference URL (ask ≤1 short Chinese question only if core screens are ambiguous; otherwise propose 3–5 core screens in Round 1) | **Zero repo clutter**: Create NO `.devflow/` or `docs/` files unless asked to export. Present previews & pause gates **directly in Chinese chat**; store `00 · Design System` + `Variables` inside `.ardot` as the living source of truth (put `motion-preview.html` in `$TEMP`/scratch unless an export folder is requested). |
+| **Project Mode**<br>*(Stage 1 Prototype Redesign or Existing `.ardot` Intake)* | `.devflow/STATE.md` exists and task is part of an active software build | Running Stage 1 prototype routes, actions, fields & `docs/prd.md` (**preserve 100% business capability**), or user's existing `.ardot` file in Mode D | Export clean files to `docs/ui/{design-spec.md, tokens.css, motion-preview.html, screens/*.png}` + bespoke SVGs to `public/assets/`, and sync gates (`awaiting-ui-direction` / `awaiting-ui-confirm` / `awaiting-intake-confirm`) in `.devflow/STATE.md` & `docs/PROGRESS.md`. |
 
 ---
 
@@ -46,7 +46,11 @@ Read [resource-pool.md](references/resource-pool.md) (curated archetypes, `asset
 
 ## 2. Entry Routing & Execution Workflows
 
-First inspect whether a confirmed style baseline already exists (`docs/ui/design-spec.md` `status: confirmed` in Project Mode, OR an existing `00 · Design System` frame + local `Variables` on `01-Design` via `fetch_file_info` + `fetch_editor_state` in Standalone Mode → route directly to **Mode C**). Otherwise run **Mode A** (or **Mode B** if given a reference URL):
+Inspect context first to pick the exact workflow:
+- **Confirmed Skill Baseline Exists** (`docs/ui/design-spec.md` `status: confirmed` in Project Mode, OR an existing `00 · Design System` frame + local `Variables` on `01-Design` in Standalone Mode) → route directly to **Mode C (Autonomous Continuation Lock)**.
+- **Pre-Existing User/Designer `.ardot` File Provided** (an open `.ardot` file already holds business screens/components authored outside this skill, without `docs/ui/design-spec.md`) → route directly to **Mode D (Read-Only Readiness Audit & Spec Bridge)**. **Never** templatize the user's design or overwrite it with Round 1 style cards.
+- **Reference Webpage URL Provided** (`https://...`) → route to **Mode B**.
+- **New Design from Prompt / Stage 1 Prototype** → run **Mode A**.
 
 ### Mode A: New Design — Zero-Waste Two-Round Funnel
 
@@ -55,7 +59,7 @@ First inspect whether a confirmed style baseline already exists (`docs/ui/design
 2. **⏸ Round 1 Gate (Show Visual Cards, Then Lock Direction)**:
    - **Always Show Real Images**: Embed and display the selected `s0x-*.png` style specimen images directly so the user sees actual typography, `60-30-10` color mood, shadow/glass texture, and card hierarchy before choosing (in hosts with visual Markdown artifacts/carousels, copy selected `assets/styles/s0x-*.png` to the artifact dir if required by host embedding rules and render inline; in Markdown files/chat, embed/link the image paths — never ask the user to pick from text descriptions alone).
    - *Standalone*: Present `1 Recommended + 2–3 Alternative` visual cards + domain fit rationale + planned Round 2 screen list in Chinese (create zero repo files; works even before `.ardot` is opened) and pause for the user to **pick 1 winning style and note any color/scope tweaks**.
-   - *Project*: Reference `.agents/skills/ui-design/assets/styles/s0x-*.png` in `PROGRESS.md ## ⚡ 待你拍板` (create zero throwaway `r1-*.png` files), set `gate: awaiting-ui-direction` in `.devflow/STATE.md`, and pause for user selection.
+   - *Project*: Reference `../.agents/skills/ui-design/assets/styles/s0x-*.png` in `docs/PROGRESS.md ## ⚡ 待你拍板` (create zero throwaway `r1-*.png` files), set `gate: awaiting-ui-direction` in `.devflow/STATE.md`, and pause for user selection.
 
 #### Round 2: Direct Locked Build & Motion Sandbox Gate (`01-Design`)
 1. **Verify Ardot & Author `00 · Design System`**: Once the user locks the direction, verify Ardot connection & Design Mode (`fetch_file_info` — catch `NO_ADAPTER` and **`m=dev` Dev-Mode Lock** per [ardot-workflow.md §1](references/ardot-workflow.md#1-on-demand-mcp-resources--connection-checks)), verify exact font styles (`get_available_fonts`), write global `Variables` (`color`, `space`, `radius` — alphabetic keys only) + `Styles`, and author the complete **`00 · Design System` Spec Board** at far left (`x: 0`) of `01-Design`.
@@ -63,7 +67,7 @@ First inspect whether a confirmed style baseline already exists (`docs/ui/design
 3. **Audit & Strip**: Run `capture_layout(problemsOnly: true)` and `capture_screenshot` (`≤2` calls/batch to `$TEMP`, inspect via `read_file`); execute the **Text-Stripping Pass** (removing non-exempt static helper prose `>6` CJK chars).
 4. **Deliverables & ⏸ Final Confirmation Gate**:
    - *Standalone*: Guide the user through the completed `01-Design` frames in Chinese chat; if motion was requested or replicated, provide the textual Motion Spec table + standalone `motion-preview.html` (in `$TEMP`/scratch or user-specified path). Export PNGs/`tokens.css`/`design-spec.md` only if requested.
-   - *Project*: Export `docs/ui/tokens.css`, `docs/ui/screens/00-design-system.png`, `docs/ui/screens/<screen>.png`, bespoke SVGs (`public/assets/`), write `docs/ui/design-spec.md` + `docs/ui/motion-preview.html`, set `gate: awaiting-ui-confirm` in `.devflow/STATE.md`, update `PROGRESS.md`, and pause for user approval before Stage 2 code restyle.
+   - *Project*: Export `docs/ui/tokens.css`, `docs/ui/screens/00-design-system.png`, `docs/ui/screens/<screen>.png`, bespoke SVGs (`public/assets/`), write `docs/ui/design-spec.md` + `docs/ui/motion-preview.html`, set `gate: awaiting-ui-confirm` in `.devflow/STATE.md`, update `docs/PROGRESS.md`, and pause for user approval before Stage 2 code restyle.
 
 ---
 
@@ -78,3 +82,16 @@ When the user provides a benchmark URL (`https://...`) in either Standalone or P
 Triggered whenever a confirmed baseline already exists (`docs/ui/design-spec.md` is `confirmed` in Project Mode, OR `01-Design` already holds a confirmed `00 · Design System` frame + local `Variables` in Standalone Mode) and the user asks to add/modify screens without requesting a global redesign:
 - **Hard Lock**: **NEVER** re-run Round 1 multi-option exploration or `search_style_guide` / `build_style_guide`.
 - **Read & Clone**: Read `docs/ui/design-spec.md` (if present) + `fetch_variables` + `batch_read` on `00 · Design System` and the main screen's App Shell → clone the shell via `C()` onto empty space on `01-Design` and build the new screens with 100% locked tokens, font pairs, and Lucide `1.75px` icons (updating `00 · Design System` in place if a new shared component emerges; archiving superseded frames to `99-Archive`).
+
+---
+
+### Mode D: Pre-Existing User/Designer `.ardot` Design — Read-Only Audit & Spec Bridge
+Triggered when the user already has a human/designer-authored `.ardot` design open (or passes a `fileUrl`) and asks to evaluate readiness or drive project delivery from it:
+1. **Strict Non-Mutation & Anti-Templatization Rules**:
+   - **Never copy or abstract any content, colors, or domain structure of the user's `.ardot` file into skill templates.**
+   - **Default to 100% read-only on `.ardot`** (works seamlessly even when `fileUrl` is in Dev Mode `m=dev`, because `fetch_*`, `batch_read`, `capture_layout`, `scan_exportable_resources`, `export_nodes`, `use_dev_mode`, and `capture_screenshot` require zero canvas writes). Ask to unlock「设计模式」**only** if the user explicitly wants AI to edit or add frames inside `.ardot`.
+2. **6-Dimension Readiness Audit** ([ardot-workflow.md §6](references/ardot-workflow.md#6-pre-existing-user-ardot-design-intake--reverse-token-bridge-mode-d)):
+   - Inspect `fetch_file_info`, `fetch_editor_state`, `fetch_variables`, `fetch_styles`, `batch_read` (top-level frames & component/spec sheets), `capture_layout(problemsOnly: true)`, `scan_exportable_resources`, and `capture_screenshot` (to `$TEMP`, inspected via `read_file`) to check: (1) editor mode (`m=dev` vs writable), (2) `Variables`/`Styles` presence vs raw inline literals, (3) screen + state coverage (`empty / loading / error / disabled / modal / popover`), (4) `Auto Layout` vs `layout: "none"` absolute coordinates & `OUTSIDE_PARENT` scroll-clipping warnings, (5) internal legend/status color contradictions, placeholder copy (`XXX`), & OS-specific font fallbacks, and (6) standard UI icons (`lucide` mappable) vs bespoke exportable SVGs/bitmaps + target viewport/motion expectations.
+3. **Chinese Audit Report & Project Handoff (`ui_mode: ardot-existing`)**:
+   - Report clearly in Chinese: **① 可直接复用的设计资产**、**② 可在代码规范层自动桥接的差异**（如无 Variables 反提炼 `tokens.css`、绝对定位转弹性布局与局部滚动、补齐常规交互态与动效曲线）、**③ 需用户拍板的业务/视觉冲突项**。
+   - Once confirmed in Project Mode, reverse-extract `docs/ui/tokens.css` + `docs/ui/design-spec.md` (`status: confirmed`, `ui_mode: ardot-existing`) + `docs/ui/screens/*.png` + bespoke `public/assets/*`, so downstream `feature-development` builds **Token-First Vertical Slices** directly without a throwaway unstyled Stage 1 DOM.

@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 2,
+  "description": "Additive multi-device, multi-harness subagent dispatch & model registry. Keyed by '<hostname>:<os>:<harness>'. Reuse when present and modelVerified=true; probe and verify before marking modelVerified=true; never delete other entries.",
+  "profiles": {
+    "qbbmnn:win32:antigravity": {
+      "device": {
+        "hostname": "qbbmnn",
+        "os": "win32",
+        "shell": "powershell"
+      },
+      "harness": "antigravity",
+      "probedAt": "2026-12-03",
+      "capabilities": {
+        "nativeSubagents": ["self", "research", "browser", "image-generator"],
+        "dynamicSubagentDefinition": true,
+        "workspaceIsolation": ["inherit", "share", "branch"],
+        "workflowOrchestration": "run_workflow",
+        "mcpServers": ["ardot-design", "blender", "comfy-local", "godot-ai", "rigby2d"],
+        "modelSelection": {
+          "subagentParam": "Model",
+          "supportedSubagentModels": ["inherit", "flash_lite", "flash", "pro"],
+          "verifiedSubagentModels": ["inherit", "flash_lite", "flash", "pro"],
+          "rejectedDirectNames": ["carbon", "neon"],
+          "notes": "invoke_subagent and run_workflow strictly enforce enum ['inherit', 'flash_lite', 'flash', 'pro'] and reject raw UI codenames like 'carbon' or 'neon' at schema validation. To run subagents on Carbon or Neon, select Carbon/Neon in the parent session and set role model='inherit' (verified: 'inherit' runs on parent's active model; 'pro'/'flash'/'flash_lite' route to dedicated Hydrogen/Flash-Lite tiers). Direct display-name pinning per worker is only available inside user-invoked /swarm."
+        }
+      },
+      "roleDispatch": {
+        "lead": {
+          "mode": "main-agent",
+          "owns": [
+            "prd-alignment",
+            "architecture-and-schema",
+            "root-cause-diagnosis",
+            "surgical-brief",
+            "post-worker-git-diff-audit",
+            "ledger-writes (docs/PROGRESS.md, AGENTS.md, .devflow/{STATE,BACKLOG,LOG}.md)"
+          ]
+        },
+        "scout": {
+          "mode": "native-subagent",
+          "tool": "invoke_subagent",
+          "typeName": "research",
+          "model": "flash",
+          "modelVerified": true,
+          "workspace": "inherit",
+          "writeAccess": false,
+          "notes": "Read-only sandbox for wide repo exploration, brownfield scans, and call-graph search; change model to 'inherit' or 'flash_lite' if preferred."
+        },
+        "verify": {
+          "mode": "dynamic-subagent",
+          "defineTool": "define_subagent",
+          "invokeTool": "invoke_subagent",
+          "definition": {
+            "Name": "slice-verifier",
+            "EnableWriteTools": true,
+            "EnableMCPTools": false,
+            "EnableSubagentTools": false
+          },
+          "model": "flash",
+          "modelVerified": true,
+          "workspace": "inherit",
+          "writeScope": "$TEMP only (zero repository file edits)",
+          "notes": "Runs CLI unit/integration/build/smoke suites and triages logs without mutating repo source."
+        },
+        "worker": {
+          "mode": "dynamic-subagent",
+          "defineTool": "define_subagent",
+          "invokeTool": "invoke_subagent",
+          "definition": {
+            "Name": "slice-worker",
+            "EnableWriteTools": true,
+            "EnableMCPTools": true,
+            "EnableSubagentTools": false
+          },
+          "model": "inherit",
+          "modelVerified": true,
+          "workspace": "inherit",
+          "parallelWorkspace": "share",
+          "writeScope": "explicit-file-allowlist (excluding docs/PROGRESS.md, AGENTS.md, .devflow/*)",
+          "notes": "Inherits parent model (e.g. Carbon/Neon selected in UI) or can be set to 'pro' / 'flash'; Main Agent audits git diff and test counts afterward."
+        },
+        "browser": {
+          "mode": "native-subagent",
+          "tool": "invoke_subagent",
+          "typeName": "browser",
+          "model": "flash",
+          "modelVerified": true,
+          "notes": "Operates live WebView/browser pages for interactive walkthroughs, responsive/motion audits, and reference URL probes."
+        }
+      }
+    }
+  }
+}

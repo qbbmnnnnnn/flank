@@ -100,9 +100,9 @@ function Sample([string]$name, [IntPtr]$handle) {
   }
 }
 
-function Row($sample) {
+function Row($sample, [bool]$forceHeartbeat = $false) {
   $key = "$($sample.visible)|$($sample.rgnType)|$($sample.rgn -join ',')|$($sample.rect -join ',')|$($sample.caption)|$($sample.borderNone)|$($sample.borderHr)"
-  if ($last[$sample.win] -ne $key -or $clock.Elapsed.TotalMilliseconds - $lastHeartbeat -gt 500) {
+  if ($last[$sample.win] -ne $key -or $forceHeartbeat) {
     $writer.WriteLine(($sample | ConvertTo-Json -Compress))
     $last[$sample.win] = $key
   }
@@ -111,13 +111,14 @@ function Row($sample) {
 try {
   while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
     $now = $clock.Elapsed.TotalMilliseconds
-    if ($now - $lastHeartbeat -gt 500) { $lastHeartbeat = $now }
+    $heartbeatDue = ($now - $lastHeartbeat) -gt 500
     $samples = @{}
     foreach ($name in $windows.Keys) {
       $sample = Sample $name $windows[$name]
       $samples[$name] = $sample
-      Row $sample
+      Row $sample $heartbeatDue
     }
+    if ($heartbeatDue) { $lastHeartbeat = $now }
     if ($Shots -and $now - $lastShot -ge $ShotEveryMs -and $samples["dock"].visible) {
       $lastShot = $now
       $dock = $samples["dock"].rect; $panel = $samples["panel"].rect
@@ -126,10 +127,16 @@ try {
       $width = $right - $left; $height = $bottom - $top
       $bitmap = [System.Drawing.Bitmap]::new($width, $height)
       $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-      $graphics.CopyFromScreen($left, $top, 0, 0, [System.Drawing.Size]::new($width, $height))
-      $bitmap.Save((Join-Path $Shots ("shot-{0:d4}-{1}.png" -f $shotIndex, [int]$now)), [System.Drawing.Imaging.ImageFormat]::Png)
-      $graphics.Dispose(); $bitmap.Dispose()
-      $shotIndex++
+      try {
+        $graphics.CopyFromScreen($left, $top, 0, 0, [System.Drawing.Size]::new($width, $height))
+        $bitmap.Save((Join-Path $Shots ("shot-{0:d4}-{1}.png" -f $shotIndex, [int]$now)), [System.Drawing.Imaging.ImageFormat]::Png)
+        $shotIndex++
+      } catch {
+        Write-Warning "Skipping desktop screenshots (desktop unavailable: $($_.Exception.Message))"
+        $Shots = ""
+      } finally {
+        $graphics.Dispose(); $bitmap.Dispose()
+      }
     }
     Start-Sleep -Milliseconds 8
   }
