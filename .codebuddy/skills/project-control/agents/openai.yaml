@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Control"
+  short_description: "Drive projects via runnable vertical slices with a 10-second human dashboard and compact AI state."
+  default_prompt: "Use $project-control to reconcile project state, continue the active slice or plan the next step, and update docs/PROGRESS.md."

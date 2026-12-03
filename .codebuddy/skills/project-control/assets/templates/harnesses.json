@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 2,
+  "description": "Additive multi-device, multi-harness subagent dispatch & model registry. Keyed by '<hostname>:<os>:<harness>'. Reuse when present and modelVerified=true; probe and verify any configured subagent model before marking modelVerified=true; never delete other entries.",
+  "profiles": {}
+}
