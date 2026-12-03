@@ -14,6 +14,20 @@
 - Keep verified feature status in `PROGRESS.md`, active work in `.devflow/STATE.md`, deferred items in `.devflow/BACKLOG.md`, and decisions in `.devflow/LOG.md`.
 - Architecture and source paths: `docs/specs.md`. Product reference: `docs/Flank-Desktop-PRD-Final.md`. Confirm storage migrations and structural UI redesigns before implementation.
 
+## Lead-Orchestrator & Pi Worker Protocol (IQ Floor + Token Economy)
+
+1. **Main Agent Owns Architecture & Final Sign-Off (IQ Floor)**:
+   - **Main Agent only**: User requirement/PRD alignment, stack & schema decisions, root-cause diagnosis, surgical implementation specs (target files, function contracts, invariants, relevant `Pitfalls & Guardrails`), line-by-line `git diff` review, and **all** edits to `PROGRESS.md`, `AGENTS.md`, and `.devflow/{STATE,BACKLOG,LOG}.md`.
+2. **Single-Layer Pi Worker Delegation (Zero Gemini Subagent Spend)**:
+   - Never invoke custom host subagents for repo audit, coding, or CLI verification (reserve host built-in `browser` subagent strictly for interactive WebView/UI pages).
+   - Offload token-heavy exploration, boilerplate/slice coding, and compile/test-fix loops to headless single-layer `pi` via `node .agents/skills/project-control/scripts/pi-delegate.mjs` (locks models to `CPA/deepseek-flash` & `CPA/kimi-k3.1-pro` via `.pi/settings.json`, strips `subagent*` tools to block 3-tier nesting, and preserves `pi-mcp-adapter`, `pi-web-access`, and global/project skills):
+     - **Read-only recon / audit**: `node .agents/skills/project-control/scripts/pi-delegate.mjs --role scout --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Read-only test / build probe**: `node .agents/skills/project-control/scripts/pi-delegate.mjs --role verify --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Routine edits / unit tests**: `node .agents/skills/project-control/scripts/pi-delegate.mjs --role fast --allow "<paths>" --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Complex multi-file slice / Stage 2 UI / MCP / vision**: `node .agents/skills/project-control/scripts/pi-delegate.mjs --role coder --allow "<paths>" [--use-skill <name>] [--file <img/doc>] --prompt-file <$TEMP/brief.md>` (`CPA/kimi-k3.1-pro`)
+3. **Mandatory Post-Worker Audit**:
+   - After every `fast` / `coder` run, confirm `[pi-delegate]` reported zero scope violations, inspect `git diff` against the surgical spec, and verify test counts before updating `.devflow/STATE.md` or `PROGRESS.md`.
+
 ## Pitfalls & Guardrails
 
 - [Dock] Keep the new-note title focusable during entrance animations: animating `visibility` on its ancestor can drop keyboard focus. Verify the focused edit control as well as the foreground window.

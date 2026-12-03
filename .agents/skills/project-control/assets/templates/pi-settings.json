@@ -1,0 +1,12 @@
+{
+  "defaultProvider": "CPA",
+  "defaultModel": "kimi-k3.1-pro",
+  "enabledModels": [
+    "CPA/deepseek-flash",
+    "CPA/kimi-k3.1-pro"
+  ],
+  "modelThinkingLevels": {
+    "CPA/deepseek-flash": "high",
+    "CPA/kimi-k3.1-pro": "high"
+  }
+}

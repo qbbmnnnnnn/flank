@@ -11,7 +11,8 @@ Trigger only when the user wants to start a project (not for read-only questions
    - Semantic CSS design tokens file (for GUI apps) wired to the component library; set `ui_mode: none` in `STATE.md` if headless/CLI/API-only;
    - Write `docs/specs.md` (concise AI-facing stack, module boundaries, initial schema).
 3. **Instantiate Control Plane from `assets/templates/`**:
-   - Root `AGENTS.md`: **MUST use `assets/templates/AGENTS.md`** verbatim in structure (preserving `## Gatekeeper Protocol` and `## Pitfalls & Guardrails`), populated with verified commands and paths.
+   - Root `AGENTS.md`: **MUST use `assets/templates/AGENTS.md`** verbatim in structure (preserving `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol`, and `## Pitfalls & Guardrails`), populated with verified commands, paths, and the resolved `pi-delegate.mjs` command (`node .agents/skills/project-control/scripts/pi-delegate.mjs` when skills live in the repo, or `node "<resolved-project-control-skill-dir>/scripts/pi-delegate.mjs"` when skills are installed globally in `~/.agents/skills/`).
+   - Project Pi model lock (`.pi/settings.json`): Run `node <resolved-pi-delegate.mjs> --init-pi-settings` (copies/merges `assets/templates/pi-settings.json` so `CPA/deepseek-flash` & `CPA/kimi-k3.1-pro` are enforced automatically). Also remove any legacy `.agents/agents/*.md` custom host subagents if present.
    - `.devflow/STATE.md`, `.devflow/BACKLOG.md`, `.devflow/LOG.md`.
    - Plan `I01` slices (3–6 slices) in `.devflow/STATE.md` and update `PROGRESS.md`.
 
@@ -33,7 +34,7 @@ Run when the workspace already has source code without `.devflow/` and the user 
    - `🎨 已美化` (working with production-grade UI)
    - `⬜ 待做` / `⏸ 搁置`
 3. **In-Place Protection & Debt Parking**:
-   - **Never** move existing source folders, swap frameworks, or rewrite valid existing docs. Map real paths into root `AGENTS.md` (if `AGENTS.md` already exists, merge `## Gatekeeper Protocol` and `## Pitfalls & Guardrails` into it without dropping existing project rules).
+   - **Never** move existing source folders, swap frameworks, or rewrite valid existing docs. Map real paths into root `AGENTS.md` (if `AGENTS.md` already exists, merge `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol` with resolved `pi-delegate.mjs` path, and `## Pitfalls & Guardrails` into it without dropping existing project rules), and run `node <resolved-pi-delegate.mjs> --init-pi-settings` to lock `.pi/settings.json` models. Remove legacy `.agents/agents/*.md` custom host subagents if present.
    - Check UI readiness (centralized CSS tokens vs. hardcoded inline styles, test coverage). Park all discovered tech debt, pre-existing broken tests, and code smells in `.devflow/BACKLOG.md` (and note pre-existing broken test baseline in `AGENTS.md ## Pitfalls & Guardrails`).
 4. **Deliver Takeover Brief (Chinese) & Ask User to Choose Track A / B / C**:
 

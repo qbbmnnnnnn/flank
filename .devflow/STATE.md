@@ -1,7 +1,7 @@
 # Active state
 - iteration: Patch-multi-monitor-dock
 - baseline: 3de0903
-- branch: master; `3de0903` committed the multi-monitor drag, mixed-DPI scaling, and right-edge collapse/expand patch; working tree adds workspace subagents (`.agents/agents/*` + `.codebuddy/agents/*`) and `project-control` dispatch wiring.
+- branch: master; `3de0903+dirty` — `3de0903` committed the multi-monitor drag, mixed-DPI scaling, and right-edge collapse/expand patch; working tree replaces `.agents/agents/*` custom host subagents with portable `project-control/scripts/pi-delegate.mjs`, `assets/templates/pi-settings.json`, `.pi/settings.json`, and updated `AGENTS.md` generation templates.
 - track: targeted maintenance requested; no storage or structural UI changes
 - phase: multi-monitor Dock drag (Windows + macOS), mixed-DPI WebView2 `RasterizationScale` + hit-region sync, and left-monitor right-edge collapse/expand verified via unit, race, and browser suites (22 Rust + 149 Vitest + 6/6 browser scenarios pass; `npm run build` green)
 - evidence: `PROGRESS.md`; follow-ups in `.devflow/BACKLOG.md`

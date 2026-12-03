@@ -86,19 +86,19 @@ Select the track matching project nature (recorded as `track` and `phase` in `.d
 
 ## 6. Routing & Change Dispatch
 
-| Need | Target Skill | Execution Mode (Main vs. Subagent) |
+| Need | Target Skill | Execution Mode (Lead Main Agent vs. Single-Layer Pi Worker) |
 |---|---|---|
 | Product scope, user flows, MVP line, observable acceptance | `product-planning` | **Main Agent only** (direct ≤1-round user alignment; never delegate) |
-| Stack selection, `I00` skeleton, takeover audit, cross-module mechanisms, spikes | `engineering-foundation` | **Main Agent** for `I00` & decisions; delegate heavy brownfield probes, cross-module audits, or `$TEMP` spikes to **`auditor`** (read-only) |
-| End-to-end slice implementation (DB + API + UI + tests), bug fixes, Stage 2 UI restyle | `feature-development` | **Main Agent** by default (single slice, `U0/U1`, bug fixes, shared contracts); spawn **`slice-worker`** (`share`/`branch`) **only** for ≥2 slices with strictly disjoint file write sets |
-| Stage 1 Ardot layout/visual redesign, standalone pure-UI design, or URL visual+motion replication | `ui-design` | **Main Agent** for Round 1 style-card selection & user gates; delegate Round 2 Ardot builds, Mode B URL probes, Mode C continuation, and Standalone builds to **`ui-designer`** |
-| Iteration close verification, Stage 2 UI audit, hard bug repro, pre-release check | `verification-acceptance` | Delegate to **`verifier`** (strictly read-only black-box session; pair with `browser` subagent when interactive WebView inspection is required) |
+| Stack selection, `I00` skeleton, takeover audit, cross-module mechanisms, spikes | `engineering-foundation` | **Main Agent** owns `I00`, stack decisions & critical security/native contracts; offload heavy brownfield probes, call-graph scans & `$TEMP` spikes to `scripts/pi-delegate.mjs --role scout` / `--role verify` (`CPA/deepseek-flash`) |
+| End-to-end slice implementation (DB + API + UI + tests), bug fixes, Stage 2 UI restyle | `feature-development` | **Main Agent** diagnoses root causes, writes surgical specs & audits `git diff`; offload heavy file generation & compile/test-fix loops to `scripts/pi-delegate.mjs --role fast` (`CPA/deepseek-flash`) or `--role coder` (`CPA/kimi-k3.1-pro`) with strict `--allow "<paths>"` (parallelizable across disjoint file sets) |
+| Stage 1 Ardot layout/visual redesign, standalone pure-UI design, or URL visual+motion replication | `ui-design` | **Main Agent** owns Round 1 style-card selection & user gates; execute Round 2 Ardot builds, Mode B URL probes & Mode C continuation via Main Agent MCP or `scripts/pi-delegate.mjs --role coder --use-skill ui-design` when `ardot-design` is mounted in Pi's `pi-mcp-adapter` |
+| Iteration close verification, Stage 2 UI audit, hard bug repro, pre-release check | `verification-acceptance` | Offload CLI test/build/smoke runs & log triage to `scripts/pi-delegate.mjs --role verify` (`CPA/deepseek-flash`, zero repo writes); pair with host built-in `browser` subagent only when live WebView UI interaction is required; **Main Agent** verifies evidence before closing |
 
-### Subagent Handshake Contract (`.agents/agents/` & `.codebuddy/agents/`)
-- **Single-Writer Ledger Rule**: **Only the Main Agent** may write `PROGRESS.md`, `.devflow/{STATE,BACKLOG,LOG}.md`, and `AGENTS.md`. Subagents never mutate ledgers and never invoke peer subagents directly.
-- **Pointer-Only Briefs**: Dispatch briefs pass (1) concrete objective, (2) exact file pointers (`AGENTS.md`, active `STATE.md` slice, `docs/specs.md`, `docs/ui/design-spec.md`), (3) permitted write paths (if any), and (4) observable DoD — never paste full chat history.
-- **Compact Structured Returns**: Subagents absorb heavy logs/screenshots/MCP ops in their own context and return a <45-line structured summary (commands + counts, artifact paths, blockers with repro, candidate pitfalls).
-- **Graceful Fallback**: If a host harness does not support subagents in the current session, execute the target `SKILL.md` in-process under the exact same boundaries.
+### Lead-Orchestrator & Pi Worker Handshake Contract
+- **IQ Floor & Single-Writer Ledger Rule**: **Only the Main Agent** diagnoses ambiguous bugs, designs cross-module contracts, reviews `git diff` line-by-line, and writes `PROGRESS.md`, `.devflow/{STATE,BACKLOG,LOG}.md`, and `AGENTS.md`. Never spawn custom Gemini host subagents (`.agents/agents/` stays absent).
+- **Single-Layer Execution (No 3-Tier Nesting, Full MCP & Skills Kept)**: Always invoke `pi` via `<project-control-dir>/scripts/pi-delegate.mjs`. It enforces `.pi/settings.json` non-Gemini models (`CPA/deepseek-flash`, `CPA/kimi-k3.1-pro`), passes `--exclude-tools subagent,subagents_enable,subagent_status` to prevent nested `pi-subagents` spawning while keeping `pi-mcp-adapter`, `pi-web-access`, and global + project skills active, and hashes `git status` before/after to block unauthorized file edits.
+- **Surgical Spec Briefs (`--prompt-file $TEMP/pi-brief.md`)**: Pass (1) concrete objective, (2) exact target file paths, signatures & invariants, (3) relevant `AGENTS.md ## Pitfalls & Guardrails` bullets, (4) explicit `--allow "<paths>"`, and (5) exact test command + observable DoD — never paste full chat history or vague PRD prose.
+- **Graceful Fallback**: If `pi` CLI or `CPA` endpoint is unreachable in a given environment, execute the target `SKILL.md` directly in the Main Agent under the same file boundaries.
 
 ### Ongoing Iteration Triage (Zero File Sprawl & Continuation Lock)
 - **New Features (3 Sizes — once `docs/ui/design-spec.md` is `confirmed`, NEVER re-run Round 1 style exploration)**:
@@ -139,4 +139,5 @@ Select the track matching project nature (recorded as `track` and `phase` in `.d
 
 - [lifecycle-and-takeover.md](references/lifecycle-and-takeover.md): Greenfield `I00`, Brownfield Takeover (Tracks A/B/C), Slice DoD, Iteration Close & State Compaction, Parallel Worktrees.
 - [migration.md](references/migration.md): Upgrading legacy `.ai-workflow/` (v1) or `.devflow/iterations/` (v2) projects.
-- `assets/templates/`: `PROGRESS.md`, `AGENTS.md`, `STATE.md`, `BACKLOG.md`, `LOG.md`.
+- `scripts/pi-delegate.mjs`: Portable single-layer Pi worker dispatcher (`scout` / `verify` / `fast` / `coder`, non-Gemini model guard, git write-scope hash check, `--init-pi-settings`).
+- `assets/templates/`: `PROGRESS.md`, `AGENTS.md`, `STATE.md`, `BACKLOG.md`, `LOG.md`, `pi-settings.json`.

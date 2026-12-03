@@ -36,12 +36,12 @@ Everything in `I00` must **actually execute**:
 4. **Repo Hygiene**: `.gitignore`, `.env.example` (never commit real secrets).
 5. **AI Documentation & Gatekeeper Implantation**:
    - Write `docs/specs.md` (compact AI-facing stack summary, module boundaries, data schema, runtime/deploy contract).
-   - **Generate root `AGENTS.md` strictly from `../project-control/assets/templates/AGENTS.md`** — keep `## Gatekeeper Protocol` and `## Pitfalls & Guardrails` intact, filled with verified commands and paths. **Never hand-write a stripped-down `AGENTS.md`.**
+   - **Generate root `AGENTS.md` strictly from `../project-control/assets/templates/AGENTS.md`** — keep `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol` (resolving `pi-delegate.mjs` to repo `.agents/skills/project-control/scripts/pi-delegate.mjs` or the global skill directory), and `## Pitfalls & Guardrails` intact, filled with verified commands and paths, and run `node <resolved-pi-delegate.mjs> --init-pi-settings` to write `.pi/settings.json`. **Never hand-write a stripped-down `AGENTS.md`.**
    - Log stack decisions in `.devflow/LOG.md`.
 
 ## 4. Brownfield Audit & Pre-Restyle Safety Net
 
-1. **Read-Only Probe + Real Boot**: Inspect manifests, entrypoints, routes, and schemas; run start and test commands. Merge `## Gatekeeper Protocol` and `## Pitfalls & Guardrails` into root `AGENTS.md` while preserving valid repo conventions. Document current architecture in `docs/specs.md` (never move source directories or swap frameworks unprompted). Park legacy debt and pre-existing broken test baselines in `.devflow/BACKLOG.md` + `AGENTS.md ## Pitfalls & Guardrails`.
+1. **Read-Only Probe + Real Boot**: Inspect manifests, entrypoints, routes, and schemas (offloading wide read-only scans to `pi-delegate.mjs --role scout` when helpful); run start and test commands. Merge `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol`, and `## Pitfalls & Guardrails` into root `AGENTS.md` while preserving valid repo conventions, and run `node <resolved-pi-delegate.mjs> --init-pi-settings`. Document current architecture in `docs/specs.md` (never move source directories or swap frameworks unprompted). Park legacy debt and pre-existing broken test baselines in `.devflow/BACKLOG.md` + `AGENTS.md ## Pitfalls & Guardrails`.
 2. **Track A UI Overhaul Safety Net**: Before rewriting legacy DOM against a new Ardot design, add minimal core API/flow smoke tests and a `tokens.css` bridge (container-scoped if migrating page-by-page) so business behavior cannot silently regress.
 
 ## 5. Spikes, Refactors & Rollback Discipline

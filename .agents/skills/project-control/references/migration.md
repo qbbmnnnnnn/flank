@@ -14,8 +14,8 @@ Detected when `.devflow/STATUS.md` or `.devflow/iterations/` exists without root
    - `.devflow/STATE.md`: Migrate active iteration goal, unclosed slices, rework state, and unplanned changes from `STATUS.md` + latest `iterations/Ixx.md`.
    - `.devflow/LOG.md`: Copy `DECISIONS.md` rows into `## Decisions`, and summarize closed `iterations/I00..I(x-1).md` into 1–2 lines each under `## Iteration History`.
    - Keep `.devflow/BACKLOG.md` (tighten to compact AI format, ≤20 parking-lot items).
-4. **Upgrade `AGENTS.md` & `docs/`**:
-   - Refresh `AGENTS.md` `## Gatekeeper Protocol`, path map, and `## Pitfalls & Guardrails` using `../assets/templates/AGENTS.md` while preserving all project-specific commands and lessons.
+4. **Upgrade `AGENTS.md`, `.pi/settings.json` & `docs/`**:
+   - Refresh `AGENTS.md` `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol` (resolving `pi-delegate.mjs` to repo `.agents/skills/...` or global `~/.agents/skills/...`), path map, and `## Pitfalls & Guardrails` using `../assets/templates/AGENTS.md` while preserving all project-specific commands and lessons. Run `node <resolved-pi-delegate.mjs> --init-pi-settings` and remove any legacy `.agents/agents/*.md`.
    - Rename/merge `docs/architecture.md` (+ any small `docs/features/*`) into `docs/specs.md` if convenient, or map existing paths in `AGENTS.md`. Merge `docs/ui/foundation.md` + `<group>.md` into `docs/ui/design-spec.md` on next UI touch.
 5. **Clean up superseded process files**: Remove `.devflow/STATUS.md`, `.devflow/ROADMAP.md`, `.devflow/DECISIONS.md`, and `.devflow/iterations/` once their active state and history are verified in `PROGRESS.md`, `STATE.md`, and `LOG.md`.
 
