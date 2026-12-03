@@ -12,7 +12,7 @@ Trigger only when the user wants to start a project (not for read-only questions
    - Write `docs/specs.md` (concise AI-facing stack, module boundaries, initial schema).
 3. **Instantiate Control Plane from `assets/templates/`**:
    - Root `AGENTS.md`: **MUST use `assets/templates/AGENTS.md`** verbatim in structure (preserving `## Gatekeeper Protocol`, `## Lead-Orchestrator & Pi Worker Protocol`, and `## Pitfalls & Guardrails`), populated with verified commands, paths, and the resolved `pi-delegate.mjs` command (`node .agents/skills/project-control/scripts/pi-delegate.mjs` when skills live in the repo, or `node "<resolved-project-control-skill-dir>/scripts/pi-delegate.mjs"` when skills are installed globally in `~/.agents/skills/`).
-   - Project Pi model lock (`.pi/settings.json`): Run `node <resolved-pi-delegate.mjs> --init-pi-settings` (copies/merges `assets/templates/pi-settings.json` so `CPA/deepseek-flash` & `CPA/kimi-k3.1-pro` are enforced automatically). Also remove any legacy `.agents/agents/*.md` custom host subagents if present.
+   - Project Pi model lock (`.pi/settings.json`): Run `node <resolved-pi-delegate.mjs> --init-pi-settings` (copies/merges `assets/templates/pi-settings.json` so `CPA/deepseek-flash`, `CPA/qwen4-max` & `CPA/kimi-k3.1-pro` at `high` thinking are enforced automatically). Also remove any legacy `.agents/agents/*.md` custom host subagents if present.
    - `.devflow/STATE.md`, `.devflow/BACKLOG.md`, `.devflow/LOG.md`.
    - Plan `I01` slices (3–6 slices) in `.devflow/STATE.md` and update `PROGRESS.md`.
 

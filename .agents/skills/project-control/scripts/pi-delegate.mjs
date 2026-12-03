@@ -3,7 +3,7 @@
  * Portable single-layer Pi worker dispatcher bundled with `project-control`.
  *
  * Guarantees:
- * 1. Enforces non-Gemini CPA model allowlist (`CPA/deepseek-flash`, `CPA/kimi-k3.1-pro`).
+ * 1. Enforces non-Gemini CPA model allowlist (`CPA/deepseek-flash`, `CPA/qwen4-max`, `CPA/kimi-k3.1-pro`) at `high` thinking.
  * 2. Strips `subagent*` tools via `--exclude-tools` to prevent 3-tier nested spawning,
  *    while preserving `pi-mcp-adapter`, `pi-web-access`, and global + project skills.
  * 3. Protects `.devflow/*`, `PROGRESS.md`, and `AGENTS.md`, and audits git write-scope
@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DEFAULT_ALLOWED_MODELS = ["CPA/deepseek-flash", "CPA/kimi-k3.1-pro"];
+const DEFAULT_ALLOWED_MODELS = ["CPA/deepseek-flash", "CPA/qwen4-max", "CPA/kimi-k3.1-pro"];
 const BLOCKED_SUBAGENT_TOOLS = ["subagent*", "contact_supervisor", "bg_wait"];
 const PROTECTED_LEDGER_PATTERNS = ["AGENTS.md", "PROGRESS.md", ".devflow", ".devflow/**"];
 
@@ -29,36 +29,42 @@ const ROLE_PRESETS = {
     model: "CPA/deepseek-flash",
     tools: "read,grep,find,ls",
     canWrite: false,
-    description: "Read-only codebase exploration, audit, and call-graph search",
+    description: "Fast read-only codebase exploration, audit, and call-graph search",
   },
   verify: {
     model: "CPA/deepseek-flash",
     tools: null,
     canWrite: false,
-    description: "Read-only test/build/smoke execution with zero repo file mutations",
+    description: "Read-only test/build/smoke execution and log triage with zero repo mutations",
   },
   fast: {
     model: "CPA/deepseek-flash",
     tools: null,
     canWrite: true,
-    description: "Routine code edits, boilerplate, unit tests, and small fixes",
+    description: "Single-file routine edits, boilerplate, unit tests, and U0/U1 tweaks",
   },
   coder: {
+    model: "CPA/qwen4-max",
+    tools: null,
+    canWrite: true,
+    description: "Primary multi-file vertical slices, strict-schema MCP tasks, and standard complex logic",
+  },
+  deep: {
     model: "CPA/kimi-k3.1-pro",
     tools: null,
     canWrite: true,
-    description: "Complex multi-file vertical slices, Stage 2 UI restyle, vision/MCP tasks",
+    description: "Heavyweight Stage 2 fine visual/CSS geometry restyles, tricky async/native races, and escalation fallback",
   },
 };
 
 function printUsage() {
   console.log(`Usage:
-  node <path-to>/pi-delegate.mjs --role <scout|verify|fast|coder> [options] [prompt]
+  node <path-to>/pi-delegate.mjs --role <scout|verify|fast|coder|deep> [options] [prompt]
 
 Options:
-  --role <name>           Worker preset: scout | verify | fast | coder (default: scout)
-  --model <provider/id>   Override model (must be in allowed non-Gemini pool)
-  --thinking <level>      Thinking level: off|minimal|low|medium|high|xhigh|max (default: high)
+  --role <name>           Worker preset: scout | verify | fast | coder | deep (default: scout)
+  --model <provider/id>   Override model (must be in allowed non-Gemini CPA pool)
+  --thinking <level>      Thinking level (default: high across all CPA models)
   --allow <patterns>      Comma-separated relative file/dir/glob write allowlist (repeatable)
   --allow-any             Allow modifying any non-ledger repo file (for fast/coder)
   --use-skill <name>      Force-invoke a discovered global/project skill via /skill:<name> (repeatable)
@@ -203,7 +209,7 @@ function resolvePiLauncher() {
 function validateModel(model) {
   if (process.env.PI_ALLOW_GEMINI !== "1" && /gemini/i.test(model)) {
     throw new Error(
-      `Blocked model "${model}": Gemini models are forbidden in delegated Pi workers. Use CPA/deepseek-flash or CPA/kimi-k3.1-pro.`
+      `Blocked model "${model}": Gemini models are forbidden in delegated Pi workers. Use CPA/deepseek-flash, CPA/qwen4-max, or CPA/kimi-k3.1-pro.`
     );
   }
   const allowed = process.env.PI_ALLOWED_MODELS

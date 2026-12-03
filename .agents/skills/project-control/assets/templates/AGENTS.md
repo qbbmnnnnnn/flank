@@ -22,15 +22,16 @@
 
 1. **Main Agent Owns Architecture & Final Sign-Off (IQ Floor)**:
    - **Main Agent only**: User requirement/PRD alignment, stack & schema decisions, root-cause diagnosis, surgical implementation specs (target files, function contracts, invariants, relevant `Pitfalls & Guardrails`), line-by-line `git diff` review, and **all** edits to `PROGRESS.md`, `AGENTS.md`, and `.devflow/{STATE,BACKLOG,LOG}.md`.
-2. **Single-Layer Pi Worker Delegation (Zero Gemini Subagent Spend)**:
+2. **Single-Layer Pi Worker Delegation (Zero Gemini Subagent Spend · Unified `high` Thinking)**:
    - Never invoke custom host subagents for repo audit, coding, or CLI verification (reserve host built-in `browser` subagent strictly for interactive WebView/UI pages).
-   - Offload token-heavy exploration, boilerplate/slice coding, and compile/test-fix loops to headless single-layer `pi` via `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}}` (locks models to `CPA/deepseek-flash` & `CPA/kimi-k3.1-pro` via `.pi/settings.json`, strips `subagent*` tools to block 3-tier nesting, and preserves `pi-mcp-adapter`, `pi-web-access`, and global/project skills):
-     - **Read-only recon / audit**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role scout --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
-     - **Read-only test / build probe**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role verify --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
-     - **Routine edits / unit tests**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role fast --allow "<paths>" --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
-     - **Complex multi-file slice / Stage 2 UI / MCP / vision**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role coder --allow "<paths>" [--use-skill <name>] [--file <img/doc>] --prompt-file <$TEMP/brief.md>` (`CPA/kimi-k3.1-pro`)
+   - Offload token-heavy exploration, slice coding, and compile/test-fix loops to headless single-layer `pi` via `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}}` (locks `.pi/settings.json` to `CPA/deepseek-flash`, `CPA/qwen4-max`, `CPA/kimi-k3.1-pro` all at `--thinking high`, strips `subagent*` tools to block 3-tier nesting, and preserves `pi-mcp-adapter`, `pi-web-access`, and global/project skills):
+     - **Read-only recon / audit (`scout`)**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role scout --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Read-only test / build probe (`verify`)**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role verify --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Single-file routine edits / unit tests (`fast`)**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role fast --allow "<paths>" --prompt-file <$TEMP/brief.md>` (`CPA/deepseek-flash`)
+     - **Multi-file vertical slice / MCP / standard complex code (`coder`)**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role coder --allow "<paths>" [--use-skill <name>] --prompt-file <$TEMP/brief.md>` (`CPA/qwen4-max`)
+     - **Stage 2 fine visual/CSS geometry restyle / subtle async-native races / 2-strike escalation (`deep`)**: `{{node .agents/skills/project-control/scripts/pi-delegate.mjs}} --role deep --allow "<paths>" [--use-skill <name>] [--file <img/doc>] --prompt-file <$TEMP/brief.md>` (`CPA/kimi-k3.1-pro`)
 3. **Mandatory Post-Worker Audit**:
-   - After every `fast` / `coder` run, confirm `[pi-delegate]` reported zero scope violations, inspect `git diff` against the surgical spec, and verify test counts before updating `.devflow/STATE.md` or `PROGRESS.md`.
+   - After every `fast` / `coder` / `deep` run, confirm `[pi-delegate]` reported zero scope violations, inspect `git diff` against the surgical spec, and verify test counts before updating `.devflow/STATE.md` or `PROGRESS.md`.
 
 ## Commands (Verified)
 
