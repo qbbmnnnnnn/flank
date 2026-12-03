@@ -103,12 +103,14 @@ pub async fn save_settings(
     if let Some(dock) = app.get_webview_window("dock") {
         if settings.dock_enabled {
             let _ = dock.show();
+            let _ = app.emit_to("dock", "dock:shown", ());
         } else {
             let _ = app.emit_to("dock", "dock:hidden", ());
             let _ = dock.hide();
             if let Some(panel) = app.get_webview_window("dock-panel") {
                 let _ = panel.hide();
             }
+            let _ = hide_all_pinned_note_windows_impl(&app);
         }
     }
     }
@@ -381,6 +383,110 @@ pub(crate) fn snapped_collapsed_dock_bounds(
     )
 }
 
+pub(crate) fn pinned_window_label(note_id: &str) -> String {
+    let safe: String = note_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "pinned-note".to_string()
+    } else {
+        format!("pinned-{safe}")
+    }
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+pub(crate) fn pinned_note_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    anchor_origin_x: f64,
+    anchor_origin_y: f64,
+    offset_x: f64,
+    offset_y: f64,
+    logical_width: f64,
+    logical_height: f64,
+    anchor_side: &str,
+    existing_rects: &[RectF64],
+) -> RectF64 {
+    let width = scale_len(logical_width, unit_scale, round_units);
+    let height = scale_len(logical_height, unit_scale, round_units);
+    let max_x = (monitor.x + monitor.width - width).max(monitor.x);
+    let max_y = (monitor.y + monitor.height - height).max(monitor.y);
+    let mut x = (anchor_origin_x + offset_x * unit_scale).clamp(monitor.x, max_x);
+    let mut y = (anchor_origin_y + offset_y * unit_scale).clamp(monitor.y, max_y);
+
+    // Gently cascade consecutive pinned notes that would otherwise stack pixel-for-pixel.
+    let collide_threshold = 16.0 * unit_scale;
+    let step_x = if anchor_side == "left" {
+        24.0 * unit_scale
+    } else {
+        -24.0 * unit_scale
+    };
+    let step_y = 24.0 * unit_scale;
+    for _ in 0..12 {
+        let collides = existing_rects.iter().any(|existing| {
+            (existing.x - x).abs() < collide_threshold && (existing.y - y).abs() < collide_threshold
+        });
+        if !collides {
+            break;
+        }
+        let next_x = (x + step_x).clamp(monitor.x, max_x);
+        let next_y = (y + step_y).clamp(monitor.y, max_y);
+        if (next_x - x).abs() < 1.0 && (next_y - y).abs() < 1.0 {
+            break;
+        }
+        x = next_x;
+        y = next_y;
+    }
+
+    RectF64 {
+        x: if round_units { x.round() } else { x },
+        y: if round_units { y.round() } else { y },
+        width,
+        height,
+    }
+}
+
+pub(crate) fn resized_pinned_note_bounds(
+    monitor: RectF64,
+    unit_scale: f64,
+    round_units: bool,
+    win_rect: RectF64,
+    logical_width: f64,
+    logical_height: f64,
+) -> RectF64 {
+    let width = scale_len(logical_width, unit_scale, round_units);
+    let height = scale_len(logical_height, unit_scale, round_units);
+    let max_x = (monitor.x + monitor.width - width).max(monitor.x);
+    let max_y = (monitor.y + monitor.height - height).max(monitor.y);
+    let x = win_rect.x.clamp(monitor.x, max_x);
+    let y = win_rect.y.clamp(monitor.y, max_y);
+    RectF64 {
+        x: if round_units { x.round() } else { x },
+        y: if round_units { y.round() } else { y },
+        width,
+        height,
+    }
+}
+
 pub(crate) fn dock_panel_bounds(
     monitor: RectF64,
     unit_scale: f64,
@@ -651,10 +757,16 @@ pub fn toggle_dock_window(app: tauri::AppHandle) -> Result<bool, String> {
         .ok_or_else(|| "dock window is unavailable".to_string())?;
     let visible = dock.is_visible().map_err(|error| error.to_string())?;
     if visible {
+        let _ = app.emit_to("dock", "dock:hidden", ());
         dock.hide().map_err(|error| error.to_string())?;
+        if let Some(panel) = app.get_webview_window("dock-panel") {
+            let _ = panel.hide();
+        }
+        let _ = hide_all_pinned_note_windows_impl(&app);
         Ok(false)
     } else {
         dock.show().map_err(|error| error.to_string())?;
+        let _ = app.emit_to("dock", "dock:shown", ());
         Ok(true)
     }
 }
@@ -753,6 +865,211 @@ pub fn hide_dock_panel(app: tauri::AppHandle) -> Result<(), String> {
         panel.hide().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn hide_all_pinned_note_windows_impl(app: &tauri::AppHandle) -> Result<Vec<String>, String> {
+    let mut hidden = Vec::new();
+    for (label, window) in app.webview_windows() {
+        if !label.starts_with("pinned-") {
+            continue;
+        }
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+            hidden.push(label);
+        }
+    }
+    Ok(hidden)
+}
+
+#[tauri::command]
+pub async fn open_pinned_note_window(
+    app: tauri::AppHandle,
+    note_id: String,
+    mode: String,
+    anchor_side: String,
+    card_offset_x: f64,
+    card_offset_y: f64,
+    logical_width: f64,
+    logical_height: f64,
+) -> Result<String, String> {
+    let label = pinned_window_label(&note_id);
+    let safe_mode = if mode == "edit" { "edit" } else { "preview" };
+    let safe_side = if anchor_side == "left" { "left" } else { "right" };
+    let width = logical_width.clamp(280.0, 560.0);
+    let height = logical_height.clamp(260.0, 920.0);
+
+    let reference = app
+        .get_webview_window("dock-panel")
+        .or_else(|| app.get_webview_window("dock"))
+        .ok_or_else(|| "dock window is unavailable".to_string())?;
+    let (monitor, ref_rect) = resolve_window_monitor(&reference, Some(safe_side))?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+
+    let existing_rects: Vec<RectF64> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(other_label, win)| {
+            other_label.starts_with("pinned-")
+                && other_label != &label
+                && win.is_visible().unwrap_or(false)
+        })
+        .filter_map(|(_, win)| window_unified_rect(&win).ok())
+        .collect();
+
+    let bounds = pinned_note_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        ref_rect.x,
+        ref_rect.y,
+        card_offset_x,
+        card_offset_y,
+        width,
+        height,
+        safe_side,
+        &existing_rects,
+    );
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        enforce_frameless_window(&existing)?;
+        apply_monitor_bounds(&existing, bounds, scale)?;
+        enforce_frameless_window(&existing)?;
+        return Ok(label);
+    }
+
+    let url = format!(
+        "index.html#/dock-pinned?noteId={}&mode={}&side={}",
+        encode_query_component(&note_id),
+        safe_mode,
+        safe_side
+    );
+    #[allow(unused_mut)]
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+            .title("Flank Note")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(true)
+            .visible(false)
+            .inner_size(width, height);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.accept_first_mouse(true);
+    }
+    let win = builder.build().map_err(|error| error.to_string())?;
+    install_frameless_dock_window(&win)?;
+    apply_monitor_bounds(&win, bounds, scale)?;
+    enforce_frameless_window(&win)?;
+    Ok(label)
+}
+
+#[tauri::command]
+pub fn show_pinned_note_window(
+    app: tauri::AppHandle,
+    note_id: String,
+    focus: Option<bool>,
+) -> Result<(), String> {
+    let label = pinned_window_label(&note_id);
+    let Some(win) = app.get_webview_window(&label) else {
+        return Ok(());
+    };
+    enforce_frameless_window(&win)?;
+    if !win.is_visible().unwrap_or(false) {
+        win.show().map_err(|error| error.to_string())?;
+    }
+    if focus.unwrap_or(true) {
+        let _ = win.set_focus();
+    }
+    enforce_frameless_window(&win)
+}
+
+#[tauri::command]
+pub fn focus_pinned_note_window(app: tauri::AppHandle, note_id: String) -> Result<(), String> {
+    show_pinned_note_window(app, note_id, Some(true))
+}
+
+#[tauri::command]
+pub async fn close_pinned_note_window(app: tauri::AppHandle, note_id: String) -> Result<(), String> {
+    let label = pinned_window_label(&note_id);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.hide();
+        win.destroy().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn hide_all_pinned_note_windows(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    hide_all_pinned_note_windows_impl(&app)
+}
+
+#[tauri::command]
+pub fn show_pinned_note_windows(app: tauri::AppHandle, note_ids: Vec<String>) -> Result<(), String> {
+    for note_id in note_ids {
+        let label = pinned_window_label(&note_id);
+        let Some(win) = app.get_webview_window(&label) else {
+            continue;
+        };
+        enforce_frameless_window(&win)?;
+        if !win.is_visible().unwrap_or(false) {
+            win.show().map_err(|error| error.to_string())?;
+        }
+        enforce_frameless_window(&win)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resize_pinned_note_window(
+    window: tauri::WebviewWindow,
+    logical_width: f64,
+    logical_height: f64,
+) -> Result<(), String> {
+    if !window.label().starts_with("pinned-") {
+        return Err("not a pinned note window".to_string());
+    }
+    let width = logical_width.clamp(280.0, 560.0);
+    let height = logical_height.clamp(260.0, 920.0);
+    let (monitor, win_rect) = resolve_window_monitor(&window, None)?;
+    let scale = monitor.scale_factor().max(0.01);
+    let mon_rect = monitor_unified_rect(&monitor);
+    let unit_scale = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let bounds = resized_pinned_note_bounds(
+        mon_rect,
+        unit_scale,
+        !cfg!(target_os = "macos"),
+        win_rect,
+        width,
+        height,
+    );
+    apply_monitor_bounds(&window, bounds, scale)?;
+    enforce_frameless_window(&window)
+}
+
+#[tauri::command]
+pub fn start_pinned_note_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    if !window.label().starts_with("pinned-") {
+        return Err("not a pinned note window".to_string());
+    }
+    if !primary_mouse_button_pressed_impl() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return crate::macos_dock::start_drag(&window);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.start_dragging().map_err(|error| error.to_string())
+    }
 }
 
 /// Toast payload for the main window. Mirrors `NotificationMessage` in notificationService.ts.
@@ -1624,5 +1941,36 @@ mod settings_tests {
         for patch in [json!({"language":"ja-JP"}), json!({"theme":"neon"}), json!({"closeBehavior":"destroy"}), json!({"unknown":true}), json!({"launchAtLogin":"yes"})] {
             assert!(merge_settings(&AppSettings::default(), None, Some(patch)).is_err());
         }
+    }
+
+    #[test]
+    fn pinned_window_labels_sanitize_note_ids_deterministically() {
+        assert_eq!(pinned_window_label("abc-123_XYZ"), "pinned-abc-123_XYZ");
+        assert_eq!(pinned_window_label("note/with:chars?"), "pinned-note_with_chars_");
+        assert_eq!(pinned_window_label(""), "pinned-note");
+    }
+
+    #[test]
+    fn pinned_note_bounds_preserve_card_origin_scale_and_cascade_multiple_notes() {
+        let monitor = RectF64 { x: 0.0, y: 0.0, width: 2560.0, height: 1600.0 };
+        // Right-docked panel at 150% DPI: panel origin (1756, 260), card offset (52, 115), size 380x490.
+        let first = pinned_note_bounds(monitor, 1.5, true, 1756.0, 260.0, 52.0, 115.0, 380.0, 490.0, "right", &[]);
+        assert_eq!(first, RectF64 { x: 1834.0, y: 433.0, width: 570.0, height: 735.0 });
+
+        // Pinning a second note from the same Dock card slot cascades inward (-24*1.5, +24*1.5).
+        let second = pinned_note_bounds(monitor, 1.5, true, 1756.0, 260.0, 52.0, 115.0, 380.0, 490.0, "right", &[first]);
+        assert_eq!(second, RectF64 { x: 1798.0, y: 469.0, width: 570.0, height: 735.0 });
+
+        // Pinning a third cascades again cleanly without colliding with either prior note.
+        let third = pinned_note_bounds(monitor, 1.5, true, 1756.0, 260.0, 52.0, 115.0, 380.0, 490.0, "right", &[first, second]);
+        assert_eq!(third, RectF64 { x: 1762.0, y: 505.0, width: 570.0, height: 735.0 });
+    }
+
+    #[test]
+    fn resized_pinned_note_clamps_inside_monitor_when_switching_preview_to_edit() {
+        let monitor = RectF64 { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let near_bottom = RectF64 { x: 600.0, y: 570.0, width: 380.0, height: 490.0 };
+        let edited = resized_pinned_note_bounds(monitor, 1.0, true, near_bottom, 380.0, 560.0);
+        assert_eq!(edited, RectF64 { x: 600.0, y: 520.0, width: 380.0, height: 560.0 });
     }
 }

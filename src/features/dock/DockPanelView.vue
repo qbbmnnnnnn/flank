@@ -7,7 +7,7 @@ import { failureReason } from "../../services/notificationService";
 import { guideCopy } from './guide';
 import { observePanelHitRegion, type PanelHitRegionController } from "./panelHitRegion";
 import { gsap } from "gsap";
-import { Bold, Code2, Heading2, ImagePlus, Italic, Link2, List, ListChecks } from "lucide-vue-next";
+import { Bold, Check, Code2, Heading2, ImagePlus, Italic, Link2, List, ListChecks, Pin } from "lucide-vue-next";
 import MarkdownEditor from '../../components/MarkdownEditor.vue';
 import MarkdownImage from '../../components/MarkdownImage.vue';
 import NoteColorPicker from '../../components/NoteColorPicker.vue';
@@ -27,7 +27,38 @@ import {
   type DockPanelOpenPayload,
   type DockRailResizePayload,
   type Note,
+  type PinnedPanelInitPayload,
+  type PinnedPanelToggleModePayload,
+  type PinnedPanelVisibilityPayload,
 } from "./bridge";
+
+const props = defineProps<{
+  pinnedMode?: boolean;
+  initialNoteId?: string;
+  initialMode?: "preview" | "edit";
+  initialSide?: AnchorSide;
+}>();
+
+function parsePinnedParams() {
+  const hash = typeof window !== "undefined" ? window.location.hash : "";
+  const [path, query = ""] = hash.replace(/^#/, "").split("?");
+  const params = new URLSearchParams(query);
+  const isPinnedRoute = Boolean(props.pinnedMode) || path === "/dock-pinned";
+  const noteId = props.initialNoteId ?? params.get("noteId") ?? "";
+  const rawMode = props.initialMode ?? params.get("mode");
+  const initialMode: "preview" | "edit" = rawMode === "edit" ? "edit" : "preview";
+  const rawSide = props.initialSide ?? params.get("side");
+  const initialSide: AnchorSide = rawSide === "left" ? "left" : "right";
+  return { isPinnedRoute, noteId, initialMode, initialSide };
+}
+
+const pinnedParams = parsePinnedParams();
+const isPinnedWindow = ref(pinnedParams.isPinnedRoute);
+const pinnedNoteId = ref(pinnedParams.noteId);
+const pinning = ref(false);
+const PINNED_WIDTH = 380;
+const PINNED_PREVIEW_HEIGHT = 490;
+const PINNED_EDIT_HEIGHT = 560;
 
 type EditorMode = "closed" | "preview" | "edit";
 type PreviewLine = {
@@ -47,7 +78,7 @@ watch(() => savedSettings.value.language, () => {
   if (isPlaceholder.value && activeNote.value) activeNote.value = { ...activeNote.value, ...guideCopy() };
 });
 
-const side = ref<AnchorSide>("right");
+const side = ref<AnchorSide>(pinnedParams.initialSide);
 const macOS = isMacOS();
 const open = ref(false);
 const edgeStaged = ref(false);
@@ -71,9 +102,15 @@ let imageDialogOpen = false;
 let unlistenOpen: (() => void) | undefined;
 let unlistenClose: (() => void) | undefined;
 let unlistenFocus: (() => void) | undefined;
+let unlistenScale: (() => void) | undefined;
 let unlistenNotesChanged: (() => void) | undefined;
 let unlistenRailResize: (() => void) | undefined;
 let unlistenDiscard: (() => void) | undefined;
+let unlistenPinnedInit: (() => void) | undefined;
+let unlistenPinnedToggleMode: (() => void) | undefined;
+let unlistenPinnedVisibility: (() => void) | undefined;
+let pinnedFallbackTimer: number | undefined;
+let pinnedInitialized = false;
 let hitRegion: PanelHitRegionController = { hold: () => () => {}, run: (animation) => Promise.resolve(animation), dispose() {} };
 let saveQueue: Promise<Note | null> = Promise.resolve(null);
 let editorGeneration = 0;
@@ -247,6 +284,191 @@ async function playPanelExit() {
   await hitRegion.run(runMotion(exit));
 }
 
+/** Match the paper's tuck-away exit inside a tight pinned window without clipping its edges. */
+async function playPinnedExit() {
+  const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+  if (!panel || isReducedMotion() || paperIsHidden(panel)) return;
+  const exit = gsap.to(panel, {
+    autoAlpha: 0,
+    scale: .9,
+    x: 18 * -inward(),
+    rotation: 2.2 * -inward(),
+    duration: .22,
+    ease: "power2.in",
+  });
+  await runMotion(exit);
+}
+
+async function resizePinnedWindowForMode(targetMode: "preview" | "edit") {
+  if (!isPinnedWindow.value || !isTauriRuntime()) return;
+  const screenHeight = window.screen?.availHeight || window.screen?.height || 1080;
+  const targetHeight = targetMode === "edit"
+    ? Math.min(PINNED_EDIT_HEIGHT, Math.round(screenHeight * 0.78))
+    : Math.min(PINNED_PREVIEW_HEIGHT, Math.round(screenHeight * 0.72));
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("resize_pinned_note_window", {
+      logicalWidth: PINNED_WIDTH,
+      logicalHeight: Math.max(320, targetHeight),
+    });
+  } catch {
+    // Keep current window dimensions if native resize fails.
+  } finally {
+    editorBody.value?.requestMeasure();
+  }
+}
+
+async function applyPinnedInit(payload: PinnedPanelInitPayload) {
+  if (pinnedNoteId.value && payload.note.id !== pinnedNoteId.value) return;
+  pinnedInitialized = true;
+  window.clearTimeout(pinnedFallbackTimer);
+  stopPanelMotion();
+  side.value = payload.anchorSide;
+  pinnedNoteId.value = payload.note.id;
+  activeNote.value = payload.note;
+  isPlaceholder.value = false;
+  isNew.value = false;
+  pinning.value = false;
+  setSaveState("idle");
+
+  if (payload.mode === "edit") {
+    draftTarget.value = payload.note;
+    draftTitle.value = payload.note.title;
+    draftBody.value = payload.note.body;
+    draftColor.value = payload.note.color;
+    editorSession.value += 1;
+    mode.value = "edit";
+  } else {
+    draftTarget.value = null;
+    mode.value = "preview";
+  }
+
+  open.value = true;
+  await nextTick();
+  const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+  if (panel) gsap.set(panel, { clearProps: "transform,opacity,visibility" });
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("show_pinned_note_window", { noteId: payload.note.id, focus: true });
+    } catch {
+      // Window may already be visible.
+    }
+  }
+  if (payload.mode === "edit") {
+    editorBody.value?.focusStart();
+  }
+}
+
+async function handlePinnedToggleMode(payload: PinnedPanelToggleModePayload) {
+  if (!isPinnedWindow.value || !open.value) return;
+  if (pinnedNoteId.value && payload.note.id !== pinnedNoteId.value) return;
+  if (mode.value === "preview") {
+    activeNote.value = payload.note;
+    editNote();
+  } else if (mode.value === "edit") {
+    await finishEditing();
+  }
+}
+
+async function handlePinnedVisibility(payload: PinnedPanelVisibilityPayload) {
+  if (!isPinnedWindow.value || !open.value) return;
+  side.value = payload.anchorSide;
+  const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+  if (!panel) return;
+  stopPanelMotion();
+  if (!payload.visible) {
+    if (mode.value === "edit") await flushSave();
+    if (isReducedMotion()) {
+      gsap.set(panel, { autoAlpha: 0 });
+      return;
+    }
+    const fadeOut = gsap.to(panel, { autoAlpha: 0, scale: .94, duration: .16, ease: "power2.in" });
+    await runMotion(fadeOut);
+    return;
+  }
+  if (isReducedMotion()) {
+    gsap.set(panel, { clearProps: "transform,opacity,visibility" });
+    return;
+  }
+  const fadeIn = gsap.fromTo(
+    panel,
+    { autoAlpha: 0, scale: .94 },
+    { autoAlpha: 1, scale: 1, duration: .24, ease: "power2.out", clearProps: "transform,opacity,visibility" },
+  );
+  await runMotion(fadeIn);
+  editorBody.value?.requestMeasure();
+}
+
+async function togglePin() {
+  if (isPlaceholder.value || pinning.value) return;
+  pinning.value = true;
+  try {
+    if (isPinnedWindow.value) {
+      if (mode.value === "edit") {
+        await flushSave();
+        if (saveState.value === "error") return;
+      }
+      const noteId = draftTarget.value?.id ?? activeNote.value?.id ?? pinnedNoteId.value;
+      await playPinnedExit();
+      if (noteId) {
+        await emitToDock(DOCK_BRIDGE.pinnedUnpin, { noteId });
+      }
+      return;
+    }
+
+    const currentMode: "preview" | "edit" = mode.value === "edit" ? "edit" : "preview";
+    let noteToPin = activeNote.value;
+    if (currentMode === "edit") {
+      const saved = await flushSave(true);
+      if (saveState.value === "error" || !saved) return;
+      noteToPin = saved;
+    }
+    if (!noteToPin) return;
+
+    const panel = root.value?.querySelector<HTMLElement>(".note-panel");
+    const rect = panel?.getBoundingClientRect();
+    const fallbackHeight = currentMode === "edit" ? PINNED_EDIT_HEIGHT : PINNED_PREVIEW_HEIGHT;
+    const cardOffsetX = rect && rect.width > 0
+      ? rect.left
+      : side.value === "left"
+        ? railWidth.value
+        : Math.max(0, window.innerWidth - railWidth.value - PINNED_WIDTH);
+    const cardOffsetY = rect && rect.height > 0
+      ? rect.top
+      : Math.max(36, (window.innerHeight - fallbackHeight) / 2);
+    const width = rect && rect.width > 0 ? rect.width : PINNED_WIDTH;
+    const height = rect && rect.height > 0 ? rect.height : fallbackHeight;
+
+    await emitToDock(DOCK_BRIDGE.pinRequest, {
+      note: noteToPin,
+      mode: currentMode,
+      cardOffsetX,
+      cardOffsetY,
+      width,
+      height,
+    });
+  } finally {
+    pinning.value = false;
+  }
+}
+
+async function onHeaderPointerDown(event: PointerEvent) {
+  if (!isPinnedWindow.value || event.button !== 0) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("button, input, textarea, a, .panel-actions, .editor-header-actions, .note-color-picker")) {
+    return;
+  }
+  event.preventDefault();
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("start_pinned_note_drag");
+  } catch {
+    // Ignore drag errors if the mouse button was already released.
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Open / close (driven by the rail)
 // ---------------------------------------------------------------------------
@@ -338,19 +560,21 @@ async function handleOpen(payload: DockPanelOpenPayload) {
   }
 }
 
-async function handleClose() {
+async function handleClose(payload?: { immediate?: boolean } | null) {
   const seq = ++requestSeq;
   const stale = () => !isCurrent(seq);
   stopPanelMotion();
   if (!open.value) return;
-  if (mode.value === "edit") {
-    await flushSave();
-    if (stale() || saveState.value === "error") return;
+  if (!payload?.immediate) {
+    if (mode.value === "edit") {
+      await flushSave();
+      if (stale() || saveState.value === "error") return;
+    }
+    await preparePanelAnimation();
+    if (stale()) return;
+    await playPanelExit();
+    if (stale()) return;
   }
-  await preparePanelAnimation();
-  if (stale()) return;
-  await playPanelExit();
-  if (stale()) return;
   open.value = false;
   edgeStaged.value = false;
   mode.value = "closed";
@@ -378,11 +602,11 @@ function derivedTitle(body: string) {
   return line.replace(/^\s*(?:#{1,6}|[-*>]|☐|☑)\s*/, "").replace(/[*_`~]/g, "").slice(0, 28);
 }
 
-async function persistDraft(generation: number): Promise<Note | null> {
+async function persistDraft(generation: number, forceCreate = false): Promise<Note | null> {
   window.clearTimeout(saveTimer);
   if (generation !== editorGeneration || mode.value !== "edit") return null;
   const body = draftBody.value;
-  if (!draftTitle.value.trim() && !body.trim() && isNew.value && !draftTarget.value) {
+  if (!forceCreate && !draftTitle.value.trim() && !body.trim() && isNew.value && !draftTarget.value) {
     setSaveState("idle");
     return null;
   }
@@ -420,9 +644,9 @@ async function persistDraft(generation: number): Promise<Note | null> {
   }
 }
 
-function flushSave(): Promise<Note | null> {
+function flushSave(forceCreate = false): Promise<Note | null> {
   const generation = editorGeneration;
-  const persist = () => persistDraft(generation);
+  const persist = () => persistDraft(generation, forceCreate);
   saveQueue = saveQueue.then(persist, persist);
   return saveQueue;
 }
@@ -463,6 +687,7 @@ function editNote() {
   setSaveState("idle");
   editorSession.value++;
   mode.value = "edit";
+  if (isPinnedWindow.value) void resizePinnedWindowForMode("edit");
   nextTick(() => editorBody.value?.focusStart());
 }
 
@@ -470,6 +695,14 @@ async function finishEditing(isStale: () => boolean = () => false) {
   const saved = await flushSave();
   if (isStale() || saveState.value === "error") return;
   if (!saved) {
+    if (isPinnedWindow.value) {
+      if (activeNote.value) {
+        draftTarget.value = null;
+        mode.value = "preview";
+        void resizePinnedWindowForMode("preview");
+      }
+      return;
+    }
     mode.value = "closed";
     open.value = false;
     requestClose();
@@ -479,6 +712,7 @@ async function finishEditing(isStale: () => boolean = () => false) {
   draftTarget.value = null;
   isNew.value = false;
   mode.value = "preview";
+  if (isPinnedWindow.value) void resizePinnedWindowForMode("preview");
   await nextTick();
   if (isStale()) return;
   const panel = root.value?.querySelector<HTMLElement>(".note-panel");
@@ -513,7 +747,13 @@ function onTitleKeydown(event: KeyboardEvent) {
 
 function onWindowKeydown(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === "Escape") requestClose();
+  if (event.key === "Escape") {
+    if (isPinnedWindow.value) {
+      if (mode.value === "edit") void finishEditing();
+      return;
+    }
+    requestClose();
+  }
   if (mode.value === "edit" && event.ctrlKey && event.key === "Enter") {
     event.preventDefault();
     void flushSave();
@@ -606,14 +846,21 @@ function toggleTask(index: number) {
 onMounted(async () => {
   document.documentElement.classList.add("dock-document");
   document.body.classList.add("dock-document");
-  if (root.value && isTauriRuntime() && /Windows NT/i.test(navigator.userAgent)) {
+  if (!isPinnedWindow.value && root.value && isTauriRuntime() && /Windows NT/i.test(navigator.userAgent)) {
     hitRegion = observePanelHitRegion(root.value);
   }
 
-  unlistenOpen = await listenOnWebview<DockPanelOpenPayload>(DOCK_BRIDGE.open, (payload) => void handleOpen(payload));
-  unlistenClose = await listenOnWebview<null>(DOCK_BRIDGE.close, () => void handleClose());
-  unlistenRailResize = await listenOnWebview<DockRailResizePayload>(DOCK_BRIDGE.railResize, (payload) => { railWidth.value = payload.railWidth; });
-  unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
+  if (isPinnedWindow.value) {
+    unlistenPinnedInit = await listenOnWebview<PinnedPanelInitPayload>(DOCK_BRIDGE.pinnedInit, (payload) => void applyPinnedInit(payload));
+    unlistenPinnedToggleMode = await listenOnWebview<PinnedPanelToggleModePayload>(DOCK_BRIDGE.pinnedToggleMode, (payload) => void handlePinnedToggleMode(payload));
+    unlistenPinnedVisibility = await listenOnWebview<PinnedPanelVisibilityPayload>(DOCK_BRIDGE.pinnedVisibility, (payload) => void handlePinnedVisibility(payload));
+    unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
+  } else {
+    unlistenOpen = await listenOnWebview<DockPanelOpenPayload>(DOCK_BRIDGE.open, (payload) => void handleOpen(payload));
+    unlistenClose = await listenOnWebview<{ immediate?: boolean } | null>(DOCK_BRIDGE.close, (payload) => void handleClose(payload));
+    unlistenRailResize = await listenOnWebview<DockRailResizePayload>(DOCK_BRIDGE.railResize, (payload) => { railWidth.value = payload.railWidth; });
+    unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
+  }
   window.addEventListener("keydown", onWindowKeydown);
 
   try {
@@ -623,21 +870,54 @@ onMounted(async () => {
       const persisted = await noteService.list({ scope: "active", query: "" });
       const current = persisted.find((note) => note.id === activeNote.value?.id);
       if (current) activeNote.value = current;
-      else requestClose();
+      else if (isPinnedWindow.value) {
+        void emitToDock(DOCK_BRIDGE.pinnedUnpin, { noteId: activeNote.value.id });
+      } else {
+        requestClose();
+      }
     });
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     const panelWindow = getCurrentWindow();
-    unlistenFocus = await panelWindow.onFocusChanged(({ payload: focused }) => {
-      // Opening the native image picker temporarily blurs its owner window.
-      // It is not an outside click: keep the editor mounted so the selected
-      // asset can be inserted into the original CodeMirror selection.
-      if (!open.value || imageDialogOpen) return;
-      // Regaining focus cancels the close the rail schedules after a blur, so
-      // a quick Alt-Tab away and back never dismisses the panel.
-      void emitToDock(focused ? DOCK_BRIDGE.focused : DOCK_BRIDGE.blurred, null);
-    });
+    if (isPinnedWindow.value) {
+      unlistenFocus = await panelWindow.onFocusChanged(({ payload: focused }) => {
+        const noteId = draftTarget.value?.id ?? activeNote.value?.id ?? pinnedNoteId.value;
+        if (!open.value || !noteId) return;
+        void emitToDock(DOCK_BRIDGE.pinnedFocus, { noteId, focused });
+      });
+      unlistenScale = await panelWindow.onScaleChanged(() => {
+        if (!open.value) return;
+        void resizePinnedWindowForMode(mode.value === "edit" ? "edit" : "preview");
+      });
+    } else {
+      unlistenFocus = await panelWindow.onFocusChanged(({ payload: focused }) => {
+        // Opening the native image picker temporarily blurs its owner window.
+        // It is not an outside click: keep the editor mounted so the selected
+        // asset can be inserted into the original CodeMirror selection.
+        if (!open.value || imageDialogOpen) return;
+        // Regaining focus cancels the close the rail schedules after a blur, so
+        // a quick Alt-Tab away and back never dismisses the panel.
+        void emitToDock(focused ? DOCK_BRIDGE.focused : DOCK_BRIDGE.blurred, null);
+      });
+    }
   } catch {
     // Browser preview has no native panel window.
+  }
+
+  if (isPinnedWindow.value && pinnedNoteId.value) {
+    await emitToDock(DOCK_BRIDGE.pinnedReady, { noteId: pinnedNoteId.value });
+    // Safety fallback if the pinned window was refreshed directly without a Dock handshake.
+    pinnedFallbackTimer = window.setTimeout(async () => {
+      if (pinnedInitialized || !pinnedNoteId.value || !isTauriRuntime()) return;
+      try {
+        const persisted = await noteService.list({ scope: "active", query: "" });
+        const found = persisted.find((note) => note.id === pinnedNoteId.value);
+        if (found) {
+          await applyPinnedInit({ note: found, mode: pinnedParams.initialMode, anchorSide: pinnedParams.initialSide });
+        }
+      } catch {
+        // Ignore fallback lookup errors.
+      }
+    }, 350);
   }
 });
 
@@ -646,12 +926,17 @@ onUnmounted(() => {
   document.body.classList.remove("dock-document");
   window.clearTimeout(saveTimer);
   window.clearTimeout(saveStateTimer);
+  window.clearTimeout(pinnedFallbackTimer);
   unlistenOpen?.();
   unlistenClose?.();
   unlistenFocus?.();
+  unlistenScale?.();
   unlistenNotesChanged?.();
   unlistenRailResize?.();
   unlistenDiscard?.();
+  unlistenPinnedInit?.();
+  unlistenPinnedToggleMode?.();
+  unlistenPinnedVisibility?.();
   hitRegion.dispose();
   window.removeEventListener("keydown", onWindowKeydown);
   stopPanelMotion();
@@ -660,14 +945,24 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main ref="root" class="dock-panel-window" :class="[`dock-${side}`, { open, 'edge-staged': edgeStaged, macos: macOS }]" :style="{ '--dock-rail': `${railWidth}px` }">
-    <button v-if="open" class="panel-dismiss-layer" type="button" :aria-label="t('关闭便签')" @click="requestClose"></button>
-    <article v-if="open && mode !== 'closed'" class="note-panel" :class="[mode, { placeholder: isPlaceholder }]" :style="paperStyle">
+  <main ref="root" class="dock-panel-window" :class="[`dock-${side}`, { open, 'edge-staged': edgeStaged, macos: macOS, 'pinned-window': isPinnedWindow }]" :style="{ '--dock-rail': `${railWidth}px` }">
+    <button v-if="open && !isPinnedWindow" class="panel-dismiss-layer" type="button" :aria-label="t('关闭便签')" @click="requestClose"></button>
+    <article v-if="open && mode !== 'closed'" class="note-panel" :class="[mode, { placeholder: isPlaceholder, pinned: isPinnedWindow }]" :style="paperStyle">
       <template v-if="mode === 'preview' && activeNote">
-        <header class="panel-header">
+        <header class="panel-header" :title="isPinnedWindow ? t('拖动顶部栏移动便签') : undefined" @pointerdown="onHeaderPointerDown">
           <h1>{{ activeNote.title }}</h1>
           <div v-if="!isPlaceholder" class="panel-actions">
-            <button type="button" :aria-label="t('编辑便签')" :title="t('编辑')" @click="editNote"><svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg></button>
+            <button
+              class="pin-button"
+              :class="{ pinned: isPinnedWindow }"
+              data-action="pin"
+              type="button"
+              :aria-pressed="isPinnedWindow ? 'true' : 'false'"
+              :aria-label="isPinnedWindow ? t('取消钉住') : t('钉在桌面')"
+              :title="isPinnedWindow ? t('取消钉住') : t('钉在桌面')"
+              @click="void togglePin()"
+            ><Pin :size="16" :stroke-width="1.9" /></button>
+            <button data-action="edit" type="button" :aria-label="t('编辑便签')" :title="t('编辑')" @click="editNote"><svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg></button>
           </div>
         </header>
         <div class="preview-body" @click="onPreviewClick">
@@ -682,9 +977,31 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else>
-        <header class="editor-header">
+        <header class="editor-header" :title="isPinnedWindow ? t('拖动顶部栏移动便签') : undefined" @pointerdown="onHeaderPointerDown">
           <div><b>{{ isNew ? t('新便签') : t('编辑便签') }}</b><span class="save-state" :class="saveState"><i></i>{{ saveState === "saving" ? t('自动保存中…') : saveState === "saved" ? t('已自动保存') : saveState === "error" ? t('保存失败') : t('自动保存') }}</span></div>
-          <NoteColorPicker class="dock-color-picker" :model-value="draftColor" :colors="palette" @update:model-value="updateColor" />
+          <div class="editor-header-actions">
+            <NoteColorPicker class="dock-color-picker" :model-value="draftColor" :colors="palette" @update:model-value="updateColor" />
+            <button
+              v-if="!isPlaceholder"
+              class="header-icon-button pin-button"
+              :class="{ pinned: isPinnedWindow }"
+              data-action="pin"
+              type="button"
+              :aria-pressed="isPinnedWindow ? 'true' : 'false'"
+              :aria-label="isPinnedWindow ? t('取消钉住') : t('钉在桌面')"
+              :title="isPinnedWindow ? t('取消钉住') : t('钉在桌面')"
+              @click="void togglePin()"
+            ><Pin :size="16" :stroke-width="1.9" /></button>
+            <button
+              v-if="isPinnedWindow"
+              class="header-icon-button"
+              data-action="finish-edit"
+              type="button"
+              :aria-label="t('完成编辑')"
+              :title="t('完成编辑')"
+              @click="void finishEditing()"
+            ><Check :size="16" :stroke-width="2" /></button>
+          </div>
         </header>
         <input v-model="draftTitle" class="editor-title" maxlength="28" :placeholder="t('标题')" @input="scheduleSave" @keydown="onTitleKeydown">
         <div class="editor-body-shell">
@@ -711,7 +1028,15 @@ onUnmounted(() => {
 .panel-dismiss-layer{position:absolute;z-index:2;inset:0;padding:0;border:0;background:transparent;pointer-events:auto;cursor:default}
 .note-panel{position:absolute;z-index:3;top:50%;right:0;width:380px;overflow:hidden;will-change:transform,opacity;border:1px solid rgba(255,255,255,.28);border-radius:20px;color:var(--paper-ink,#2c2930);background:var(--paper,#ffe78a);box-shadow:none;transform:translateY(-50%);transform-origin:right center}.macos .note-panel{-webkit-backface-visibility:hidden;backface-visibility:hidden}.dock-left .note-panel{left:0;right:auto;transform-origin:left center}.edge-staged.dock-right .note-panel{right:var(--dock-rail,104px)}.edge-staged.dock-left .note-panel{left:var(--dock-rail,104px)}.note-panel::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(145deg,rgba(255,255,255,.26),transparent 26%,rgba(107,73,25,.05))}
 .note-panel.preview{height:min(490px,72vh)}.note-panel.edit{height:min(560px,78vh)}
-.panel-header{position:relative;z-index:1;height:64px;padding:0 15px 0 19px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(70,55,30,.11)}.panel-header h1{min-width:0;margin:0;overflow:hidden;color:var(--paper-ink,#29262b);font-size:22px;line-height:1.2;letter-spacing:-.025em;text-overflow:ellipsis;white-space:nowrap;user-select:text;-webkit-user-select:text}.panel-actions{display:flex;gap:6px}.panel-actions button,.panel-close{width:30px;height:30px;padding:0;display:grid;place-items:center;border:0;border-radius:50%;color:var(--paper-ink-soft,rgba(40,35,31,.58));background:rgba(255,255,255,.22);cursor:pointer;transition:background .18s ease,transform .18s ease}.panel-actions button:hover,.panel-close:hover{background:rgba(255,255,255,.42);transform:scale(1.06)}.panel-actions svg,.panel-close svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.pinned-window .note-panel{position:relative;top:auto;left:auto;right:auto;width:100%;height:100%;box-sizing:border-box;transform:none;transform-origin:center center}
+.pinned-window .panel-header,.pinned-window .editor-header{cursor:grab}
+.pinned-window .panel-header:active,.pinned-window .editor-header:active{cursor:grabbing}
+.pinned-window .panel-header h1{user-select:none;-webkit-user-select:none}
+.panel-header{position:relative;z-index:1;height:64px;padding:0 15px 0 19px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(70,55,30,.11)}.panel-header h1{min-width:0;margin:0;overflow:hidden;color:var(--paper-ink,#29262b);font-size:22px;line-height:1.2;letter-spacing:-.025em;text-overflow:ellipsis;white-space:nowrap;user-select:text;-webkit-user-select:text}.panel-actions,.editor-header-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto}.panel-actions button,.header-icon-button,.panel-close{width:30px;height:30px;padding:0;display:grid;place-items:center;border:0;border-radius:50%;color:var(--paper-ink-soft,rgba(40,35,31,.58));background:rgba(255,255,255,.22);cursor:pointer;transition:background .18s ease,color .18s ease,transform .18s ease,box-shadow .18s ease}.panel-actions button:hover,.header-icon-button:hover,.panel-close:hover{background:rgba(255,255,255,.42);transform:scale(1.06)}.panel-actions svg,.header-icon-button svg,.panel-close svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.pin-button svg{width:15px;height:15px;transform:rotate(32deg);transition:transform .2s cubic-bezier(.22,1,.36,1),fill .18s ease}
+.pin-button.pinned{color:var(--paper-ink,#29262b);background:rgba(44,41,48,.16);box-shadow:inset 0 0 0 1px rgba(44,41,48,.2)}
+.pin-button.pinned:hover{background:rgba(44,41,48,.24)}
+.pin-button.pinned svg{transform:rotate(0deg);fill:currentColor}
 .preview-body{position:relative;z-index:1;height:calc(100% - 64px);padding:18px 22px 30px;overflow-y:auto;font-size:var(--note-body-font-size,16px);line-height:1.85;font-synthesis:weight style;user-select:text;-webkit-user-select:text;scrollbar-width:thin;scrollbar-color:rgba(70,55,30,.22) transparent}.preview-body p{min-height:1.7em;margin:2px 0}.preview-body h1,.preview-body h2,.preview-body h3{margin:19px 0 8px;color:var(--paper-ink,#29262b);font-weight:800;line-height:1.3}.preview-body h1{font-size:1.55em}.preview-body h2{font-size:1.35em}.preview-body h3{font-size:1.18em}.preview-body :deep(strong){color:var(--paper-ink,#29262b);font-weight:800}.preview-body :deep(em){font-style:italic}.preview-body :deep(code){padding:2px 5px;border-radius:5px;background:rgba(255,255,255,.28);font-family:"Cascadia Code",Consolas,monospace;font-size:.9em}.preview-body :deep(a){color:#315f9f;text-decoration-thickness:1px;text-underline-offset:2px}.preview-body blockquote{margin:8px 0;padding-left:12px;border-left:3px solid var(--paper-ink-soft,rgba(54,48,53,.3));color:var(--paper-ink-soft,rgba(54,48,53,.72))}
 .preview-task,.preview-list{display:flex;align-items:flex-start;gap:9px;margin:5px 0}.preview-task button{width:19px;height:19px;flex:0 0 auto;margin-top:6px;padding:0;display:grid;place-items:center;border:1.6px solid var(--paper-ink-soft,rgba(54,48,53,.48));border-radius:6px;color:var(--paper-ink,#fff);background:rgba(255,255,255,.2);cursor:pointer}.preview-task.done button{border-color:#3d985c;background:#4cab69}.preview-task.done button::after{content:"✓";font-size:13px;font-weight:800;line-height:1}.preview-task.done span{opacity:.55;text-decoration:line-through}.preview-list i{width:5px;height:5px;flex:0 0 auto;margin:10px 5px 0 6px;border-radius:50%;background:currentColor;opacity:.58}
 .editor-header{position:relative;z-index:3;height:56px;padding:0 14px 0 19px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid rgba(70,55,30,.11)}.editor-header>div:first-child{display:flex;align-items:center;gap:9px;white-space:nowrap}.editor-header b{font-size:13px}.save-state{display:inline-flex;align-items:center;gap:6px;color:var(--paper-ink-soft,rgba(45,39,34,.58));font-size:11px;font-weight:650;transition:opacity .18s ease}.save-state.idle,.save-state.typing{opacity:0}.save-state i{width:6px;height:6px;border-radius:50%;background:var(--paper-ink-soft,rgba(45,39,34,.28))}.save-state.saving i{background:#4e7fc9;animation:panel-pulse .7s ease-in-out infinite alternate}.save-state.saved i{background:#3e9b5d}.save-state.error{color:#a33f3f}.save-state.error i{background:#d34f4f}.dock-color-picker{--color-picker-border:rgba(64,54,45,.18);--color-picker-border-active:rgba(64,54,45,.34);--color-picker-ink:var(--paper-ink-soft,rgba(45,39,34,.62));--color-picker-control:rgba(255,255,255,.18);--color-picker-control-hover:rgba(255,255,255,.32)}

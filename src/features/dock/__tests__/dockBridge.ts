@@ -563,6 +563,83 @@ export class DockBridge {
     this.commands.set("set_dock_panel_hit_region", (args) => {
       this.native.push({ action: "dock-panel:region", detail: `${(args?.regions as unknown[]).length} parts`, at: Date.now() });
     });
+    const pinnedLabel = (noteId: string) => `pinned-${noteId.replace(/[^a-zA-Z0-9_-]/g, "_") || "note"}`;
+    this.commands.set("open_pinned_note_window", (args) => {
+      const noteId = String(args?.noteId ?? "");
+      const label = pinnedLabel(noteId);
+      const width = Math.round(Number(args?.logicalWidth ?? 380));
+      const height = Math.round(Number(args?.logicalHeight ?? 490));
+      const win = this.window(label, width, height);
+      win.size = { width, height };
+      win.position = {
+        x: Math.round(Number(args?.cardOffsetX ?? 0)),
+        y: Math.round(Number(args?.cardOffsetY ?? 0)),
+      };
+      this.native.push({ action: `${label}:open`, detail: `${width}x${height}`, at: Date.now() });
+      return label;
+    });
+    this.commands.set("show_pinned_note_window", (args) => {
+      const label = pinnedLabel(String(args?.noteId ?? ""));
+      const win = this.windows.get(label);
+      if (!win) return;
+      win.visible = true;
+      this.native.push({ action: `${label}:show`, at: Date.now() });
+      if (args?.focus !== false) this.focusWindow(label);
+    });
+    this.commands.set("focus_pinned_note_window", (args) => {
+      const label = pinnedLabel(String(args?.noteId ?? ""));
+      const win = this.windows.get(label);
+      if (!win) return;
+      win.visible = true;
+      this.native.push({ action: `${label}:focus`, at: Date.now() });
+      this.focusWindow(label);
+    });
+    this.commands.set("close_pinned_note_window", (args) => {
+      const label = pinnedLabel(String(args?.noteId ?? ""));
+      const win = this.windows.get(label);
+      if (!win) return;
+      win.visible = false;
+      if (win.focused) this.focusWindow(null);
+      this.windows.delete(label);
+      this.native.push({ action: `${label}:close`, at: Date.now() });
+    });
+    this.commands.set("hide_all_pinned_note_windows", () => {
+      const hidden: string[] = [];
+      for (const [label, win] of this.windows.entries()) {
+        if (!label.startsWith("pinned-")) continue;
+        if (win.visible) {
+          win.visible = false;
+          if (win.focused) this.focusWindow(null);
+          hidden.push(label);
+          this.native.push({ action: `${label}:hide`, at: Date.now() });
+        }
+      }
+      return hidden;
+    });
+    this.commands.set("show_pinned_note_windows", (args) => {
+      const noteIds = (args?.noteIds as string[] | undefined) ?? [];
+      for (const noteId of noteIds) {
+        const label = pinnedLabel(noteId);
+        const win = this.windows.get(label);
+        if (!win) continue;
+        win.visible = true;
+        this.native.push({ action: `${label}:show`, at: Date.now() });
+      }
+    });
+    this.commands.set("resize_pinned_note_window", (args) => {
+      const label = this.currentLabel();
+      const win = this.windows.get(label);
+      if (!win) return;
+      const width = Math.round(Number(args?.logicalWidth ?? 380));
+      const height = Math.round(Number(args?.logicalHeight ?? 490));
+      win.size = { width, height };
+      this.native.push({ action: `${label}:resize`, detail: `${width}x${height}`, at: Date.now() });
+    });
+    this.commands.set("start_pinned_note_drag", () => {
+      if (!this.primaryPressed) return;
+      const label = this.currentLabel();
+      this.native.push({ action: `${label}:drag`, at: Date.now() });
+    });
   }
 
   resolveMonitorForWindow(win: FakeWindow, anchorSide: "left" | "right" | null): MonitorSpec {
@@ -687,6 +764,7 @@ export const tauriWebviewWindow = () => ({
  * fake-timer callback once several views are mounted.
  */
 export const bridgeOverrides = () => ({
+  emitToWindow: (label: string, event: string, payload: unknown) => bridge.emitTo(label, event, payload),
   emitToPanel: (event: string, payload: unknown) => bridge.emitTo("dock-panel", event, payload),
   emitToDock: (event: string, payload: unknown) => bridge.emitTo("dock", event, payload),
   listenOnWebview: (event: string, handler: (payload: unknown) => void) => bridge.listen(event, ({ payload }) => handler(payload)),

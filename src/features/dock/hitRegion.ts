@@ -132,7 +132,7 @@ export function observeDockHitRegion(root: HTMLElement): DockHitRegionController
   }
 
   function isExpandedCard(element: HTMLElement, pointerOnRail: boolean, now: number): boolean {
-    const activeNow = pointerOnRail || hovered.has(element) || element.matches(".active, .actions, .nearest");
+    const activeNow = pointerOnRail || hovered.has(element) || element.matches(".active, .actions, .nearest, .pinned");
     if (activeNow) {
       expandedUntil.set(element, Number.POSITIVE_INFINITY);
       return true;

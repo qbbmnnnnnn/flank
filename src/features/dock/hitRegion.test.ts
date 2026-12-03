@@ -154,4 +154,32 @@ describe("observeDockHitRegion interaction & retract lifecycle", () => {
     await flushPromises();
     expect(lastRegions()[0]).toMatchObject({ left: 93, right: 156 });
   });
+
+  it("keeps multiple pinned tabs expanded in the hit region after the pointer leaves", async () => {
+    controller = observeDockHitRegion(root);
+    await vi.advanceTimersByTimeAsync(20);
+    await flushPromises();
+    expect(lastRegions()[0].left).toBe(62);
+    expect(lastRegions()[1].left).toBe(62);
+
+    tabA.classList.add("pinned");
+    tabB.classList.add("pinned");
+    await vi.advanceTimersByTimeAsync(20);
+    await flushPromises();
+    expect(lastRegions()[0].left).toBeLessThanOrEqual(5);
+    expect(lastRegions()[1].left).toBeLessThanOrEqual(5);
+
+    // Even well past the 380ms retract window with no hover, pinned cards stay unclipped.
+    await vi.advanceTimersByTimeAsync(600);
+    await flushPromises();
+    expect(lastRegions()[0].left).toBeLessThanOrEqual(5);
+    expect(lastRegions()[1].left).toBeLessThanOrEqual(5);
+
+    // Unpinning tabA lets it retract while tabB remains expanded.
+    tabA.classList.remove("pinned");
+    await vi.advanceTimersByTimeAsync(450);
+    await flushPromises();
+    expect(lastRegions()[0].left).toBe(62);
+    expect(lastRegions()[1].left).toBeLessThanOrEqual(5);
+  });
 });

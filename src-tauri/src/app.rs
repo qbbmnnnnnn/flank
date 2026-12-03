@@ -101,8 +101,10 @@ fn toggle_dock(app: &tauri::AppHandle) {
             if let Some(panel) = app.get_webview_window("dock-panel") {
                 let _ = panel.hide();
             }
+            let _ = crate::commands::system::hide_all_pinned_note_windows_impl(app);
         } else {
             let _ = dock.show();
+            let _ = app.emit_to("dock", "dock:shown", ());
         }
     }
 }
@@ -386,6 +388,14 @@ pub fn run() {
             crate::commands::system::settle_dock_panel,
             crate::commands::system::prepare_dock_panel_animation,
             crate::commands::system::hide_dock_panel,
+            crate::commands::system::open_pinned_note_window,
+            crate::commands::system::show_pinned_note_window,
+            crate::commands::system::focus_pinned_note_window,
+            crate::commands::system::close_pinned_note_window,
+            crate::commands::system::hide_all_pinned_note_windows,
+            crate::commands::system::show_pinned_note_windows,
+            crate::commands::system::resize_pinned_note_window,
+            crate::commands::system::start_pinned_note_drag,
             crate::commands::system::show_main_notification
         ])
         .run(tauri::generate_context!())

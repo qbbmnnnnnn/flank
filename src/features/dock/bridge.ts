@@ -43,6 +43,45 @@ export interface DockRailResizePayload {
   railWidth: number;
 }
 
+export interface DockPanelPinRequestPayload {
+  note: Note;
+  mode: "preview" | "edit";
+  /** Card top-left offset inside `dock-panel` in CSS logical pixels. */
+  cardOffsetX: number;
+  cardOffsetY: number;
+  width: number;
+  height: number;
+}
+
+export interface PinnedPanelInitPayload {
+  note: Note;
+  mode: "preview" | "edit";
+  anchorSide: AnchorSide;
+}
+
+export interface PinnedPanelNotePayload {
+  noteId: string;
+}
+
+export interface PinnedPanelFocusPayload {
+  noteId: string;
+  focused: boolean;
+}
+
+export interface PinnedPanelToggleModePayload {
+  note: Note;
+}
+
+export interface PinnedPanelVisibilityPayload {
+  visible: boolean;
+  anchorSide: AnchorSide;
+}
+
+export function pinnedWindowLabel(noteId: string): string {
+  const safe = noteId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `pinned-${safe || "note"}`;
+}
+
 export const DOCK_BRIDGE = {
   open: "dock-panel:open",
   close: "dock-panel:close",
@@ -53,8 +92,16 @@ export const DOCK_BRIDGE = {
   /** The panel regained focus; the rail drops any close a blur had scheduled. */
   focused: "dock-panel:focused",
   requestClose: "dock-panel:request-close",
+  pinRequest: "dock-panel:pin-request",
+  pinnedReady: "pinned-panel:ready",
+  pinnedInit: "pinned-panel:init",
+  pinnedToggleMode: "pinned-panel:toggle-mode",
+  pinnedFocus: "pinned-panel:focus",
+  pinnedUnpin: "pinned-panel:unpin",
+  pinnedVisibility: "pinned-panel:visibility",
   createNote: "dock:create-note",
   hidden: "dock:hidden",
+  shown: "dock:shown",
   railResize: "dock:rail-resize",
   nativePointer: "dock:native-pointer",
 } as const;
@@ -67,16 +114,18 @@ export function isMacOS(): boolean {
   return /Macintosh|Mac OS X/i.test(window.navigator.userAgent);
 }
 
-export async function emitToPanel<T>(event: string, payload: T): Promise<void> {
+export async function emitToWindow<T>(label: string, event: string, payload: T): Promise<void> {
   if (!isTauriRuntime()) return;
   const { emitTo } = await import("@tauri-apps/api/event");
-  await emitTo("dock-panel", event, payload);
+  await emitTo(label, event, payload);
+}
+
+export async function emitToPanel<T>(event: string, payload: T): Promise<void> {
+  await emitToWindow("dock-panel", event, payload);
 }
 
 export async function emitToDock<T>(event: string, payload: T): Promise<void> {
-  if (!isTauriRuntime()) return;
-  const { emitTo } = await import("@tauri-apps/api/event");
-  await emitTo("dock", event, payload);
+  await emitToWindow("dock", event, payload);
 }
 
 export async function listenOnWebview<T>(
@@ -84,6 +133,10 @@ export async function listenOnWebview<T>(
   handler: (payload: T) => void,
 ): Promise<(() => void) | undefined> {
   if (!isTauriRuntime()) return undefined;
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<T>(event, (eventPayload) => handler(eventPayload.payload));
+  const [{ listen }, { getCurrentWindow }] = await Promise.all([
+    import("@tauri-apps/api/event"),
+    import("@tauri-apps/api/window"),
+  ]);
+  const label = getCurrentWindow().label;
+  return listen<T>(event, (eventPayload) => handler(eventPayload.payload), { target: label });
 }

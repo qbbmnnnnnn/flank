@@ -15,12 +15,18 @@ import { noteService } from "../../services/noteService";
 import {
   DOCK_BRIDGE,
   emitToPanel,
+  emitToWindow,
   isMacOS,
   isTauriRuntime,
   listenOnWebview,
+  pinnedWindowLabel,
   type DockPanelDiscardedPayload,
+  type DockPanelPinRequestPayload,
   type DockPanelSavePayload,
   type Note,
+  type PinnedPanelFocusPayload,
+  type PinnedPanelInitPayload,
+  type PinnedPanelNotePayload,
 } from "./bridge";
 import { notePaperStyle } from "../../services/noteColorService";
 import { createNoteSortable, moveItem } from "../notes/sortable";
@@ -77,6 +83,8 @@ const sorting = ref(false);
 const panelOpen = ref(false);
 const activeNoteId = ref<string | null>(null);
 const isNewNotePending = ref(false);
+const pinnedNoteIds = ref<string[]>([]);
+const isPinned = (id: string) => pinnedNoteIds.value.includes(id);
 
 let context: gsap.Context | undefined;
 let media: gsap.MatchMedia | undefined;
@@ -93,11 +101,20 @@ let unlistenPanelDiscarded: (() => void) | undefined;
 let unlistenPanelBlurred: (() => void) | undefined;
 let unlistenPanelFocused: (() => void) | undefined;
 let unlistenPanelRequestClose: (() => void) | undefined;
+let unlistenPanelPinRequest: (() => void) | undefined;
+let unlistenPinnedReady: (() => void) | undefined;
+let unlistenPinnedFocus: (() => void) | undefined;
+let unlistenPinnedUnpin: (() => void) | undefined;
 let unlistenCreateNote: (() => void) | undefined;
 let unlistenDockHidden: (() => void) | undefined;
+let unlistenDockShown: (() => void) | undefined;
 let unlistenNativePointer: (() => void) | undefined;
 let panelToken = 0;
 let suppressBlurUntil = 0;
+let focusedPinnedId: string | null = null;
+let lastFocusedPinned: { noteId: string; blurredAt: number } | null = null;
+const pendingPinnedInits = new Map<string, PinnedPanelInitPayload>();
+const pinnedReadyWaiters = new Map<string, () => void>();
 const hoverTimers = new Map<string, number>();
 const quickSetters = new Map<HTMLElement, { x: (value: number) => void; scaleX: (value: number) => void; scaleY: (value: number) => void }>();
 let railMoveFrame: number | undefined;
@@ -156,8 +173,13 @@ async function loadDockNotes() {
     }
     notes.value = fresh;
     if (notes.value.length > 0 && activeNoteId.value === GUIDE_NOTE_ID) await closePanel();
+    const activeIds = new Set(fresh.map((item) => item.id));
+    for (const pinnedId of [...pinnedNoteIds.value]) {
+      if (!activeIds.has(pinnedId)) void unpinNote(pinnedId);
+    }
     await nextTick();
     setupQuickSetters();
+    applyPinnedRestTransforms();
     setupNoteSortable();
     updateScrollEdges();
   } catch {
@@ -174,6 +196,10 @@ async function applyDockSettings(settings: AppSettings) {
   // now instead of jumping there on the next expand.
   if (dockCollapsed.value && sideChanged) await placeCollapsedDock();
   await resizeDock();
+  if (sideChanged && !dockCollapsed.value) {
+    await nextTick();
+    resetRail();
+  }
 }
 
 function applyPlacementMetrics(placement: DockPlacement | null | undefined) {
@@ -296,6 +322,20 @@ function hideDockPanel() {
 
 async function openNote(note: Note) {
   const isPlaceholder = note.id === GUIDE_NOTE_ID;
+  if (!isPlaceholder && isPinned(note.id)) {
+    if (panelOpen.value) await closePanel();
+    const wasAlreadyFocused =
+      focusedPinnedId === note.id ||
+      (lastFocusedPinned?.noteId === note.id && Date.now() - lastFocusedPinned.blurredAt < 450);
+    focusedPinnedId = note.id;
+    lastFocusedPinned = null;
+    await invokeTauri("focus_pinned_note_window", { noteId: note.id });
+    if (wasAlreadyFocused) {
+      await emitToWindow(pinnedWindowLabel(note.id), DOCK_BRIDGE.pinnedToggleMode, { note });
+    }
+    return;
+  }
+
   if (panelOpen.value && activeNoteId.value === note.id) {
     // Persisted notes toggle preview/edit; the Dock-only guide stays read-only.
     suppressBlurUntil = Date.now() + 260;
@@ -308,6 +348,8 @@ async function openNote(note: Note) {
   panelOpen.value = true;
   activeNoteId.value = note.id;
   isNewNotePending.value = false;
+  focusedPinnedId = null;
+  lastFocusedPinned = null;
   suppressBlurUntil = Date.now() + 260;
   window.clearTimeout(pendingCloseTimer);
   panelToken += 1;
@@ -334,6 +376,8 @@ async function createNote() {
   panelOpen.value = true;
   activeNoteId.value = null;
   isNewNotePending.value = true;
+  focusedPinnedId = null;
+  lastFocusedPinned = null;
   suppressBlurUntil = Date.now() + 260;
   window.clearTimeout(pendingCloseTimer);
   panelToken += 1;
@@ -341,7 +385,7 @@ async function createNote() {
   await emitToPanel(DOCK_BRIDGE.open, { note: null, anchorSide: side.value, isNew: true, sameNote: false, isPlaceholder: false, dockRailWidth: layout.value.railWidth });
 }
 
-async function closePanel() {
+async function closePanel(immediate = false) {
   if (!panelOpen.value) return;
   window.clearTimeout(pendingCloseTimer);
   suppressBlurUntil = Date.now() + 260;
@@ -351,11 +395,147 @@ async function closePanel() {
   resetRail();
   panelToken += 1;
   const token = panelToken;
-  await emitToPanel(DOCK_BRIDGE.close, null);
+  await emitToPanel(DOCK_BRIDGE.close, immediate ? { immediate: true } : null);
+  if (immediate) {
+    hideDockPanel();
+    return;
+  }
   // Give the panel's exit animation time to run before hiding the native window.
   window.setTimeout(() => {
     if (panelToken === token) hideDockPanel();
   }, 240);
+}
+
+async function onPanelPinRequest(payload: DockPanelPinRequestPayload) {
+  const note = payload.note;
+  if (!note || note.id === GUIDE_NOTE_ID) return;
+  const index = notes.value.findIndex((item) => item.id === note.id);
+  if (index === -1) notes.value.unshift(note);
+  else notes.value[index] = note;
+  if (!isPinned(note.id)) {
+    pinnedNoteIds.value = [...pinnedNoteIds.value, note.id];
+  }
+  focusedPinnedId = note.id;
+  lastFocusedPinned = null;
+  const initPayload: PinnedPanelInitPayload = {
+    note,
+    mode: payload.mode,
+    anchorSide: side.value,
+  };
+  pendingPinnedInits.set(note.id, initPayload);
+
+  const readyPromise = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pinnedReadyWaiters.delete(note.id);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 350);
+    pinnedReadyWaiters.set(note.id, finish);
+  });
+
+  if (isTauriRuntime()) {
+    await invokeTauri<string>("open_pinned_note_window", {
+      noteId: note.id,
+      mode: payload.mode,
+      anchorSide: side.value,
+      cardOffsetX: payload.cardOffsetX,
+      cardOffsetY: payload.cardOffsetY,
+      logicalWidth: payload.width,
+      logicalHeight: payload.height,
+    });
+    await readyPromise;
+    // If the window already existed before this request, deliver init directly.
+    if (pendingPinnedInits.has(note.id)) {
+      pendingPinnedInits.delete(note.id);
+      await emitToWindow(pinnedWindowLabel(note.id), DOCK_BRIDGE.pinnedInit, initPayload);
+    }
+  } else {
+    pinnedReadyWaiters.get(note.id)?.();
+    pendingPinnedInits.delete(note.id);
+  }
+
+  await closePanel(true);
+  await nextTick();
+  setupQuickSetters();
+  applyPinnedRestTransforms();
+  hitRegion?.refresh();
+}
+
+async function onPinnedReady(payload: PinnedPanelNotePayload) {
+  const initPayload = pendingPinnedInits.get(payload.noteId);
+  if (!initPayload) return;
+  pendingPinnedInits.delete(payload.noteId);
+  await emitToWindow(pinnedWindowLabel(payload.noteId), DOCK_BRIDGE.pinnedInit, initPayload);
+  pinnedReadyWaiters.get(payload.noteId)?.();
+}
+
+function onPinnedFocus(payload: PinnedPanelFocusPayload) {
+  if (!isPinned(payload.noteId)) return;
+  if (payload.focused) {
+    focusedPinnedId = payload.noteId;
+    lastFocusedPinned = null;
+  } else if (focusedPinnedId === payload.noteId) {
+    focusedPinnedId = null;
+    lastFocusedPinned = { noteId: payload.noteId, blurredAt: Date.now() };
+  }
+}
+
+async function unpinNote(noteId: string) {
+  pendingPinnedInits.delete(noteId);
+  pinnedReadyWaiters.get(noteId)?.();
+  if (focusedPinnedId === noteId) focusedPinnedId = null;
+  if (lastFocusedPinned?.noteId === noteId) lastFocusedPinned = null;
+  if (isPinned(noteId)) {
+    pinnedNoteIds.value = pinnedNoteIds.value.filter((id) => id !== noteId);
+  }
+  await invokeTauri("close_pinned_note_window", { noteId });
+  await nextTick();
+  resetRail();
+  hitRegion?.refresh();
+}
+
+async function hidePinnedWindowsForCollapse() {
+  if (pinnedNoteIds.value.length === 0) return;
+  await Promise.all(
+    pinnedNoteIds.value.map((noteId) =>
+      emitToWindow(pinnedWindowLabel(noteId), DOCK_BRIDGE.pinnedVisibility, {
+        visible: false,
+        anchorSide: side.value,
+      }),
+    ),
+  );
+  if (!isReducedMotion()) await delay(160);
+  await invokeTauri("hide_all_pinned_note_windows");
+}
+
+async function restorePinnedWindows() {
+  if (pinnedNoteIds.value.length === 0) return;
+  const activeIds = new Set(notes.value.map((item) => item.id));
+  const deadIds = pinnedNoteIds.value.filter((id) => !activeIds.has(id));
+  for (const deadId of deadIds) {
+    await invokeTauri("close_pinned_note_window", { noteId: deadId });
+  }
+  if (deadIds.length > 0) {
+    pinnedNoteIds.value = pinnedNoteIds.value.filter((id) => activeIds.has(id));
+  }
+  if (pinnedNoteIds.value.length === 0) return;
+  await invokeTauri("show_pinned_note_windows", { noteIds: [...pinnedNoteIds.value] });
+  await Promise.all(
+    pinnedNoteIds.value.map((noteId) =>
+      emitToWindow(pinnedWindowLabel(noteId), DOCK_BRIDGE.pinnedVisibility, {
+        visible: true,
+        anchorSide: side.value,
+      }),
+    ),
+  );
+  await nextTick();
+  setupQuickSetters();
+  applyPinnedRestTransforms();
+  hitRegion?.refresh();
 }
 
 function onPanelSave(payload: DockPanelSavePayload) {
@@ -371,6 +551,7 @@ function onPanelSave(payload: DockPanelSavePayload) {
   }
   nextTick(() => {
     setupQuickSetters();
+    applyPinnedRestTransforms();
     setupNoteSortable();
     updateScrollEdges();
   });
@@ -385,8 +566,11 @@ function onPanelDiscarded(payload: DockPanelDiscardedPayload) {
 }
 
 async function prepareOpenNoteMutation(note: Note): Promise<Note> {
-  if (!panelOpen.value || activeNoteId.value !== note.id) return note;
+  const openInEphemeral = panelOpen.value && activeNoteId.value === note.id;
+  const openInPinned = isPinned(note.id);
+  if (!openInEphemeral && !openInPinned) return note;
 
+  const targetLabel = openInPinned ? pinnedWindowLabel(note.id) : "dock-panel";
   const requestId = crypto.randomUUID();
   const discarded = new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -397,7 +581,7 @@ async function prepareOpenNoteMutation(note: Note): Promise<Note> {
   });
 
   try {
-    await emitToPanel(DOCK_BRIDGE.discard, { noteId: note.id, requestId });
+    await emitToWindow(targetLabel, DOCK_BRIDGE.discard, { noteId: note.id, requestId });
     await discarded;
   } catch (cause) {
     const pending = pendingDiscards.get(requestId);
@@ -471,6 +655,30 @@ function onRailMove(event: PointerEvent) {
   queueRailMove(event.clientY, hovered);
 }
 
+function restTabTransform(id: string | undefined) {
+  const peek = peekScale.value;
+  const direction = inward();
+  if (id && isPinned(id)) {
+    return { x: 24 * peek * direction, scale: 1.08 };
+  }
+  if (id && id === activeNoteId.value) {
+    return { x: 20 * peek * direction, scale: 1 };
+  }
+  return { x: 0, scale: 1 };
+}
+
+function applyPinnedRestTransforms() {
+  if (sorting.value) return;
+  root.value?.querySelectorAll<HTMLElement>(".note-tab").forEach((tab) => {
+    const id = tab.dataset.id;
+    if (!id || (!isPinned(id) && id !== activeNoteId.value)) return;
+    const rest = restTabTransform(id);
+    quickSetters.get(tab)?.scaleX(rest.scale);
+    quickSetters.get(tab)?.scaleY(rest.scale);
+    quickSetters.get(tab)?.x(rest.x);
+  });
+}
+
 function flushRailMove() {
   railMoveFrame = undefined;
   const move = pendingRailMove;
@@ -484,15 +692,22 @@ function flushRailMove() {
   let nearestDistance = Number.POSITIVE_INFINITY;
 
   for (const tab of tabs) {
+    const id = tab.dataset.id;
+    const pinned = Boolean(id && isPinned(id));
     const rect = tab.getBoundingClientRect();
     const distance = Math.abs(move.clientY - (rect.top + rect.height / 2));
     const influence = gsap.utils.clamp(0, 1, 1 - distance / (132 * peek));
-    const scale = 1 + influence * .14;
+    const baseScale = 1 + influence * .14;
+    const scale = pinned ? Math.max(1.08, baseScale) : baseScale;
     let x = gsap.utils.mapRange(0, 1, 0, 24 * peek * direction, influence);
-    if (tab.dataset.id === activeNoteId.value) x += 20 * peek * direction;
-    if (tab === hovered && tab.dataset.id) {
+    if (id === activeNoteId.value) x += 20 * peek * direction;
+    else if (pinned) {
+      const pinnedPull = (24 + influence * 10) * peek * direction;
+      x = direction > 0 ? Math.max(x, pinnedPull) : Math.min(x, pinnedPull);
+    }
+    if (tab === hovered && id) {
       x = gsap.utils.mapRange(0, 1, 0, 4 * peek * direction, influence);
-      x += (actionNote.value === tab.dataset.id ? 42 : 20) * peek * direction;
+      x += (actionNote.value === id ? 42 : 20) * peek * direction;
     }
     quickSetters.get(tab)?.scaleX(scale);
     quickSetters.get(tab)?.scaleY(scale);
@@ -509,9 +724,10 @@ function resetRail() {
   actionNote.value = null;
   peekNote.value = null;
   root.value?.querySelectorAll<HTMLElement>(".note-tab").forEach((tab) => {
-    quickSetters.get(tab)?.scaleX(1);
-    quickSetters.get(tab)?.scaleY(1);
-    quickSetters.get(tab)?.x(tab.dataset.id === activeNoteId.value ? 20 * peekScale.value * inward() : 0);
+    const rest = restTabTransform(tab.dataset.id);
+    quickSetters.get(tab)?.scaleX(rest.scale);
+    quickSetters.get(tab)?.scaleY(rest.scale);
+    quickSetters.get(tab)?.x(rest.x);
     tab.classList.remove("nearest");
   });
 }
@@ -521,7 +737,10 @@ function beginHover(note: Note) {
   window.clearTimeout(hoverTimers.get(note.id));
   peekNote.value = note.id;
   const tab = findTab(note.id);
-  if (tab) quickSetters.get(tab)?.x(20 * peekScale.value * inward());
+  if (tab) {
+    const targetX = isPinned(note.id) ? 24 : 20;
+    quickSetters.get(tab)?.x(targetX * peekScale.value * inward());
+  }
   if (note.id === GUIDE_NOTE_ID) return;
   const timer = window.setTimeout(() => {
     if (peekNote.value !== note.id) return;
@@ -538,7 +757,12 @@ function endHover(note: Note) {
   if (peekNote.value === note.id) peekNote.value = null;
   if (actionNote.value === note.id) actionNote.value = null;
   const tab = findTab(note.id);
-  if (tab) quickSetters.get(tab)?.x(note.id === activeNoteId.value ? 20 * peekScale.value * inward() : 0);
+  if (tab) {
+    const rest = restTabTransform(note.id);
+    quickSetters.get(tab)?.scaleX(rest.scale);
+    quickSetters.get(tab)?.scaleY(rest.scale);
+    quickSetters.get(tab)?.x(rest.x);
+  }
 }
 
 function controlElements() {
@@ -703,6 +927,7 @@ function setupNoteSortable() {
     onCancel() {
       sorting.value = false;
       setupQuickSetters();
+      applyPinnedRestTransforms();
       setupNoteSortable();
     },
   });
@@ -716,12 +941,14 @@ async function reorderDockNotes(oldIndex: number, newIndex: number) {
   sorting.value = false;
   if (reordered === previous) {
     setupQuickSetters();
+    applyPinnedRestTransforms();
     setupNoteSortable();
     return;
   }
   notes.value = reordered;
   await nextTick();
   setupQuickSetters();
+  applyPinnedRestTransforms();
   setupNoteSortable();
   updateScrollEdges();
   if (!isTauriRuntime()) return;
@@ -770,6 +997,7 @@ async function mutateNote(note: Note, kind: "archive" | "delete") {
     notes.value = notes.value.filter((item) => item.id !== note.id);
     quickSetters.delete(findTab(note.id) as HTMLElement);
     if (activeNoteId.value === note.id) await closePanel();
+    if (isPinned(note.id)) await unpinNote(note.id);
     showToast(kind === "archive" ? t('“{title}”已归档', { title: note.title }) : t('“{title}”已移到最近删除', { title: note.title }), "success");
   } catch {
     showToast(t(kind === "archive" ? '归档失败，便签可能已在其他窗口修改' : '删除失败，便签可能已在其他窗口修改'), "error");
@@ -815,7 +1043,10 @@ async function collapseDock() {
   const anchorOffsetY = rect && rect.height > 0 ? rect.top + rect.height / 2 : null;
   try {
     const rail = root.value?.querySelector<HTMLElement>(".dock-rail");
-    if (rail) await animateVisibility(rail, { autoAlpha: 0, x: 18 * -inward(), duration: .2, ease: "power2.in" });
+    await Promise.all([
+      rail ? animateVisibility(rail, { autoAlpha: 0, x: 18 * -inward(), duration: .2, ease: "power2.in" }) : Promise.resolve(),
+      hidePinnedWindowsForCollapse(),
+    ]);
     dockCollapsed.value = true;
     await nextTick();
 
@@ -845,6 +1076,7 @@ async function collapseDock() {
     try { await restoreExpandedWindow(); } catch { /* Preserve the original error below. */ }
     const rail = root.value?.querySelector<HTMLElement>(".dock-rail");
     if (rail) gsap.set(rail, { clearProps: "opacity,visibility,transform" });
+    void restorePinnedWindows();
     console.error("Unable to collapse Dock", error);
   } finally {
     releaseRegion?.();
@@ -947,6 +1179,7 @@ async function expandDock() {
       });
       gsap.set(rail, { clearProps: "opacity,visibility,transform" });
     }
+    await restorePinnedWindows();
   } catch (error) {
     console.error("Unable to expand Dock", error);
   } finally {
@@ -1117,8 +1350,15 @@ onMounted(async () => {
   unlistenPanelBlurred = await listenOnWebview<null>(DOCK_BRIDGE.blurred, onPanelBlurred);
   unlistenPanelFocused = await listenOnWebview<null>(DOCK_BRIDGE.focused, onPanelFocused);
   unlistenPanelRequestClose = await listenOnWebview<null>(DOCK_BRIDGE.requestClose, onPanelRequestClose);
+  unlistenPanelPinRequest = await listenOnWebview<DockPanelPinRequestPayload>(DOCK_BRIDGE.pinRequest, (payload) => void onPanelPinRequest(payload));
+  unlistenPinnedReady = await listenOnWebview<PinnedPanelNotePayload>(DOCK_BRIDGE.pinnedReady, (payload) => void onPinnedReady(payload));
+  unlistenPinnedFocus = await listenOnWebview<PinnedPanelFocusPayload>(DOCK_BRIDGE.pinnedFocus, onPinnedFocus);
+  unlistenPinnedUnpin = await listenOnWebview<PinnedPanelNotePayload>(DOCK_BRIDGE.pinnedUnpin, (payload) => void unpinNote(payload.noteId));
   unlistenCreateNote = await listenOnWebview<null>(DOCK_BRIDGE.createNote, () => void createNote());
   unlistenDockHidden = await listenOnWebview<null>(DOCK_BRIDGE.hidden, () => void closePanel());
+  unlistenDockShown = await listenOnWebview<null>(DOCK_BRIDGE.shown, () => {
+    if (!dockCollapsed.value) void restorePinnedWindows();
+  });
   if (macOS) {
     unlistenNativePointer = await listenOnWebview<DockNativePointerEvent>(DOCK_BRIDGE.nativePointer, onNativePointer);
   }
@@ -1145,11 +1385,19 @@ onUnmounted(() => {
     reject(new Error("Dock unmounted"));
   });
   pendingDiscards.clear();
+  pinnedReadyWaiters.forEach((finish) => finish());
+  pinnedReadyWaiters.clear();
+  pendingPinnedInits.clear();
   unlistenPanelBlurred?.();
   unlistenPanelFocused?.();
   unlistenPanelRequestClose?.();
+  unlistenPanelPinRequest?.();
+  unlistenPinnedReady?.();
+  unlistenPinnedFocus?.();
+  unlistenPinnedUnpin?.();
   unlistenCreateNote?.();
   unlistenDockHidden?.();
+  unlistenDockShown?.();
   unlistenNativePointer?.();
   unlistenSettings?.();
   unlistenScale?.();
@@ -1172,7 +1420,7 @@ onUnmounted(() => {
       <div class="rail-controls rail-controls-top"><button class="adaptive-control" data-control="collapse" type="button" :aria-label="t('收起便签栏')" @click="collapseDock"><Minimize2 :size="18" :stroke-width="1.8" /></button></div>
       <div class="note-list-shell" :class="{ 'overflow-top': canScrollUp, 'overflow-bottom': canScrollDown }">
         <div ref="noteList" class="note-list" :class="{ sorting }" @scroll="updateScrollEdges" @pointerenter="showControls">
-        <div v-for="note in displayNotes" :key="note.id" class="note-tab" :class="{ active: activeNoteId === note.id, actions: actionNote === note.id, guide: note.id === GUIDE_NOTE_ID }" :data-id="note.id" role="button" tabindex="0" draggable="false" :aria-label="t('打开{title}', { title: note.title })" :aria-roledescription="note.id === GUIDE_NOTE_ID ? undefined : t('可排序便签')" @pointerenter="beginHover(note)" @pointerleave="endHover(note)" @click="onTabClick(note, $event)" @keydown.enter.prevent="openNote(note)" @keydown.space.prevent="openNote(note)">
+        <div v-for="note in displayNotes" :key="note.id" class="note-tab" :class="{ active: activeNoteId === note.id, pinned: isPinned(note.id), actions: actionNote === note.id, guide: note.id === GUIDE_NOTE_ID }" :data-id="note.id" role="button" tabindex="0" draggable="false" :aria-label="t('打开{title}', { title: note.title })" :aria-roledescription="note.id === GUIDE_NOTE_ID ? undefined : t('可排序便签')" @pointerenter="beginHover(note)" @pointerleave="endHover(note)" @click="onTabClick(note, $event)" @keydown.enter.prevent="openNote(note)" @keydown.space.prevent="openNote(note)">
           <span class="paper" :style="notePaperStyle(note.color)"><span class="title">{{ displayTitle(note.title) }}</span><span v-if="note.id !== GUIDE_NOTE_ID" class="quick-actions"><button type="button" :title="t('归档')" :aria-label="t('归档')" @click.stop="archiveNote(note)"><svg viewBox="0 0 24 24"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg></button><button type="button" :title="t('删除')" :aria-label="t('删除')" @click.stop="deleteNote(note)"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg></button></span></span>
         </div>
         </div>
@@ -1188,7 +1436,7 @@ onUnmounted(() => {
 
 <style scoped>
 .dock-window{--rail:104px;--tab-width:88px;--tab-margin:-48px;--spine:42px;--title-width:36px;--note-height:126px;--title-size:16px;--action-btn:26px;--action-icon:14px;--action-gap:7px;--action-edge:6px;--action-spine:7px;--ease:cubic-bezier(.22,1,.36,1);width:100vw;height:100vh;position:relative;overflow:hidden;color:#29262b;background:transparent;pointer-events:none;user-select:none;-webkit-user-select:none;font-family:var(--note-font,"Noty Display","Microsoft YaHei",Geist,"Segoe UI",sans-serif)}.dock-window svg,.note-tab,.paper,.collapsed-launcher img{-webkit-user-drag:none}.note-tab,.rail-controls>button,.collapsed-launcher{pointer-events:auto}.dock-rail{position:absolute;z-index:5;top:50%;right:0;width:var(--rail);height:calc(var(--list-target) + 160px);padding:3px 0;display:flex;flex-direction:column;align-items:flex-end;transform:translateY(-50%);perspective:700px;pointer-events:none}.dock-left .dock-rail{left:0;right:auto;align-items:flex-start}
-.note-list-shell{position:relative;width:100%;min-height:0;height:var(--list-target);flex:0 0 var(--list-target);overflow:hidden;pointer-events:none}.note-list{width:100%;height:100%;max-height:none;padding:14px 0;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;gap:var(--note-gap);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scroll-behavior:smooth;scrollbar-width:none}.note-list::-webkit-scrollbar{display:none}.dock-left .note-list{align-items:flex-start}.note-tab{position:relative;width:var(--tab-width);height:var(--note-height);flex:0 0 var(--note-height);margin:0 var(--tab-margin) 0 0;padding:0;border:0;color:#302c2e;background:transparent;cursor:pointer;transform-origin:right center;will-change:transform;rotate:var(--tilt,0deg)}.note-tab+.note-tab{margin-top:var(--note-margin-top)}.dock-left .note-tab{margin-right:0;margin-left:var(--tab-margin);transform-origin:left center}.note-tab:nth-child(1){--tilt:-1.8deg;z-index:1}.note-tab:nth-child(2){--tilt:.9deg;z-index:2}.note-tab:nth-child(3){--tilt:-1.1deg;z-index:3}.note-tab:nth-child(4){--tilt:1.25deg;z-index:4}.note-tab:nth-child(5){--tilt:-1.35deg;z-index:5}.note-tab:nth-child(n+6){--tilt:-1deg}.note-tab.nearest,.note-tab.active,.note-tab:hover,.note-tab.note-sort-chosen{z-index:12}.note-list.sorting{cursor:grabbing}.note-tab.note-sort-chosen .paper{transform:scale(1.04);filter:brightness(1.055);box-shadow:0 14px 30px rgba(0,0,0,.18)}.note-tab.note-sort-ghost{opacity:.18}.note-tab.note-sort-drag .paper{filter:brightness(1.065);box-shadow:0 18px 34px rgba(0,0,0,.22)}.paper{position:absolute;inset:0;overflow:hidden;display:block;border-radius:18px 0 0 18px;background:var(--paper);box-shadow:none;transition:filter .2s ease,transform .2s var(--ease),box-shadow .2s var(--ease)}.note-tab:hover .paper{filter:brightness(1.045);box-shadow:none}.dock-left .paper{border-radius:0 18px 18px 0;box-shadow:none}.paper::after{content:"";position:absolute;inset:0;background:linear-gradient(145deg,rgba(255,255,255,.3),transparent 40%,rgba(60,45,30,.05));pointer-events:none}.paper::before{content:"";position:absolute;z-index:2;top:9px;bottom:9px;right:calc(100% - var(--spine));border-right:1px dashed rgba(72,58,43,.2)}.title{position:absolute;z-index:3;left:0;top:9px;bottom:9px;width:var(--title-width);display:grid;place-items:center;writing-mode:vertical-rl;text-orientation:upright;color:var(--paper-ink,rgb(47,42,40));font-size:var(--title-size);font-weight:700;letter-spacing:.04em;overflow:hidden;text-overflow:ellipsis}.dock-left .title{left:auto;right:0}
+.note-list-shell{position:relative;width:100%;min-height:0;height:var(--list-target);flex:0 0 var(--list-target);overflow:hidden;pointer-events:none}.note-list{width:100%;height:100%;max-height:none;padding:14px 0;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;gap:var(--note-gap);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scroll-behavior:smooth;scrollbar-width:none}.note-list::-webkit-scrollbar{display:none}.dock-left .note-list{align-items:flex-start}.note-tab{position:relative;width:var(--tab-width);height:var(--note-height);flex:0 0 var(--note-height);margin:0 var(--tab-margin) 0 0;padding:0;border:0;color:#302c2e;background:transparent;cursor:pointer;transform-origin:right center;will-change:transform;rotate:var(--tilt,0deg)}.note-tab+.note-tab{margin-top:var(--note-margin-top)}.dock-left .note-tab{margin-right:0;margin-left:var(--tab-margin);transform-origin:left center}.note-tab:nth-child(1){--tilt:-1.8deg;z-index:1}.note-tab:nth-child(2){--tilt:.9deg;z-index:2}.note-tab:nth-child(3){--tilt:-1.1deg;z-index:3}.note-tab:nth-child(4){--tilt:1.25deg;z-index:4}.note-tab:nth-child(5){--tilt:-1.35deg;z-index:5}.note-tab:nth-child(n+6){--tilt:-1deg}.note-tab.pinned{z-index:10}.note-tab.nearest,.note-tab.active,.note-tab:hover,.note-tab.note-sort-chosen{z-index:12}.note-list.sorting{cursor:grabbing}.note-tab.note-sort-chosen .paper{transform:scale(1.04);filter:brightness(1.055);box-shadow:0 14px 30px rgba(0,0,0,.18)}.note-tab.note-sort-ghost{opacity:.18}.note-tab.note-sort-drag .paper{filter:brightness(1.065);box-shadow:0 18px 34px rgba(0,0,0,.22)}.paper{position:absolute;inset:0;overflow:hidden;display:block;border-radius:18px 0 0 18px;background:var(--paper);box-shadow:none;transition:filter .2s ease,transform .2s var(--ease),box-shadow .2s var(--ease)}.note-tab:hover .paper,.note-tab.pinned .paper{filter:brightness(1.045);box-shadow:none}.dock-left .paper{border-radius:0 18px 18px 0;box-shadow:none}.paper::after{content:"";position:absolute;inset:0;background:linear-gradient(145deg,rgba(255,255,255,.3),transparent 40%,rgba(60,45,30,.05));pointer-events:none}.paper::before{content:"";position:absolute;z-index:2;top:9px;bottom:9px;right:calc(100% - var(--spine));border-right:1px dashed rgba(72,58,43,.2)}.title{position:absolute;z-index:3;left:0;top:9px;bottom:9px;width:var(--title-width);display:grid;place-items:center;writing-mode:vertical-rl;text-orientation:upright;color:var(--paper-ink,rgb(47,42,40));font-size:var(--title-size);font-weight:700;letter-spacing:.04em;overflow:hidden;text-overflow:ellipsis}.dock-left .title{left:auto;right:0}
 .quick-actions{position:absolute;z-index:4;top:0;bottom:0;right:var(--action-edge);left:calc(var(--spine) + var(--action-spine));display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--action-gap);opacity:0;transform:translateX(7px) scale(.92);pointer-events:none;transition:opacity .16s ease,transform .22s var(--ease)}.dock-left .quick-actions{left:var(--action-edge);right:auto;transform:translateX(-7px) scale(.92)}.note-tab.actions .quick-actions{opacity:1;transform:none}.quick-actions button{width:var(--action-btn);height:var(--action-btn);padding:0;display:grid;place-items:center;border:0;border-radius:9px;color:var(--paper-ink-soft,rgba(52,45,44,.63));background:transparent;pointer-events:none;cursor:pointer;transition:color .18s ease,background .18s ease,transform .2s var(--ease)}.note-tab.actions .quick-actions button{pointer-events:auto}.quick-actions svg{width:var(--action-icon);height:var(--action-icon);fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.quick-actions button:hover{color:#fff;transform:scale(1.06)}.quick-actions button:hover:first-child{background:#5b92e8;box-shadow:none}.quick-actions button:hover:last-child{background:#ef6262;box-shadow:none}
 .rail-controls{position:relative;z-index:30;width:100%;padding-top:10px;display:flex;flex:0 0 auto;flex-direction:column;align-items:flex-end;opacity:0;visibility:hidden;transform:translateX(18px);pointer-events:none}.rail-controls-top{height:46px;padding-top:0}.dock-left .rail-controls{align-items:flex-start;transform:translateX(-18px)}.controls-visible .rail-controls{pointer-events:none}.rail-controls .separator{position:absolute;z-index:2;top:4px;right:0;width:40px;height:1px;margin:0;background:rgba(255,255,255,.18)}.dock-left .rail-controls .separator{right:auto;left:0}.rail-controls>button{position:relative;width:40px;height:40px;margin:0 0 6px 0;padding:0;display:grid;place-items:center;border:1px solid rgba(255,255,255,.22);border-radius:50%;color:rgba(255,255,255,.82);background:rgba(24,26,31,.88);box-shadow:0 6px 18px rgba(0,0,0,.22);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);cursor:pointer;transition:color .18s ease,border-color .18s ease,box-shadow .2s var(--ease)}.dock-left .rail-controls>button{margin:0 0 6px 0}.rail-controls>button>svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s var(--ease)}.rail-controls>button:hover{color:#fff}.rail-controls>button:hover>svg{transform:scale(1.16)}.rail-controls>button:active>svg{transform:scale(.94)}
 .adaptive-control.selected{color:#fff;border-color:rgba(255,255,255,.72);box-shadow:0 0 0 3px rgba(255,255,255,.14),0 7px 22px rgba(0,0,0,.3),inset 0 0 14px rgba(255,255,255,.1)}.adaptive-control.selected>svg{transform:scale(1.12)}.rail-controls>button[data-control="add"].selected>svg{transform:rotate(45deg) scale(1.06)}

@@ -19,6 +19,11 @@ export const router = createRouter({
       component: () => import("../../features/dock/DockPanelView.vue"),
     },
     {
+      path: "/dock-pinned",
+      name: "dock-pinned",
+      component: () => import("../../features/dock/DockPanelView.vue"),
+    },
+    {
       path: "/:pathMatch(.*)*",
       redirect: "/",
     },

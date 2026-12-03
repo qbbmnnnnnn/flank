@@ -1,9 +1,10 @@
 # Flank Desktop · 技术架构与实现映射
 
 - **产品与架构参考**：`docs/Flank-Desktop-PRD-Final.md`、`docs/Flank-Technical-Architecture.md`（所有文档描述均须以当前运行代码实测为准）。
-- **前端启动链路**：`src/main.ts` 在挂载 Vue + Pinia 前加载设置与外观主题；`src/app/router/index.ts` 将 Hash 路由 `/`、`/dock`、`/dock-panel` 分别映射至资料库主页、侧边 Dock 栏与便签弹出面板，「设置」在资料库视图内打开。
+- **前端启动链路**：`src/main.ts` 在挂载 Vue + Pinia 前加载设置与外观主题；`src/app/router/index.ts` 将 Hash 路由 `/`、`/dock`、`/dock-panel`、`/dock-pinned` 分别映射至资料库主页、侧边 Dock 栏、临时便签弹出面板与独立钉住便签窗口，「设置」在资料库视图内打开。
 - **桌面原生启动链路**：`src-tauri/src/main.rs` → `lib.rs` → `app.rs`；窗口参数与构建钩子定义于 `src-tauri/tauri.conf.json`。
-- **前后端通信（IPC）**：`src/contracts/` 类型契约 → `src/services/` 服务封装 → `src-tauri/src/commands/` Rust 命令处理。`noteService` 在数据变更成功后派发 `notes:changed` 事件同步多窗口状态。
+- **前后端通信（IPC）**：`src/contracts/` 类型契约 → `src/services/` 服务封装 → `src-tauri/src/commands/` Rust 命令处理。`noteService` 在数据变更成功后派发 `notes:changed` 事件同步多窗口状态；`bridge.ts` 的 `listenOnWebview` 显式绑定 `{ target: getCurrentWindow().label }`，防止 Tauri v2 `emitTo` 在多个并行 `pinned-*` 窗口间串扰。
+- **多便签桌面钉住（`pinned-*` 独立窗口）**：`src-tauri/src/commands/system.rs` 提供 `open_pinned_note_window`（`async`）、`close_pinned_note_window`（`async`）、`show_pinned_note_window`、`focus_pinned_note_window`、`hide_all_pinned_note_windows`、`show_pinned_note_windows`、`resize_pinned_note_window`、`start_pinned_note_drag`；窗口权限在 `src-tauri/capabilities/default.json` 中通过 `"pinned-*"` 匹配。每张钉住便签均为紧贴卡片尺寸的独立无边框透明置顶窗口（挂载 `install_frameless_dock_window`），由 `DockView.vue` 统一协调多面板状态、Dock 标签持续伸出态（`.pinned` + `hitRegion.ts` 展开包络）及收起/展开 Dock 时的隐藏与恢复。
 - **Windows Dock 与弹出框点击穿透**：
   - `src/features/dock/hitRegion.ts` 计算裁剪后的便签标签边界与圆形功能按钮，按窗口物理像素坐标调用 `set_dock_hit_region`（`commands/dock_region.rs`），并在跨混合 DPI 显示器切换触发 `devicePixelRatio` 变化时自动重算。
   - `dock-panel` 纸张卡片通过 `panelHitRegion.ts` → `set_dock_panel_hit_region` 动态更新命中区；Windows 下 `settle_dock_panel` / `prepare_dock_panel_animation` 为空操作，避免 `set_panel_dock_passthrough` 的固定窄条覆盖实测卡片区域。
