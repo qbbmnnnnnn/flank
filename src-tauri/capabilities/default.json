@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for the Flank main and Dock windows",
-  "windows": ["main", "dock", "dock-panel", "pinned-*"],
+  "windows": ["main", "dock", "dock-panel", "dock-menu", "pinned-*"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
@@ -20,6 +20,7 @@
     "core:window:allow-current-monitor",
     "core:window:allow-monitor-from-point",
     "dialog:allow-open",
+    "dialog:allow-message",
     "updater:default",
     "process:allow-restart"
   ]

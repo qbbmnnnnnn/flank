@@ -88,6 +88,21 @@
           "notes": "Operates live WebView/browser pages for interactive walkthroughs, responsive/motion audits, and reference URL probes."
         }
       }
+    },
+    "qbbmnn:win32:codebuddy": {
+      "device": { "hostname": "qbbmnn", "os": "win32", "shell": "cmd.exe" },
+      "harness": "codebuddy",
+      "capabilities": {
+        "nativeSubagents": ["code-explorer"],
+        "modelSelection": { "subagentParam": null, "supportedSubagentModels": [] }
+      },
+      "roleDispatch": {
+        "lead": { "mode": "main-agent" },
+        "scout": { "mode": "native-subagent", "tool": "task", "typeName": "code-explorer", "model": null, "modelVerified": false, "dispatchVerified": true, "writeAccess": false },
+        "verify": { "mode": "main-agent" },
+        "worker": { "mode": "main-agent" },
+        "browser": { "mode": "main-agent" }
+      }
     }
   }
 }

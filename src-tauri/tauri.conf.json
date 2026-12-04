@@ -59,6 +59,22 @@
         "skipTaskbar": true,
         "focus": false,
         "visible": false
+      },
+      {
+        "label": "dock-menu",
+        "title": "Flank Dock Menu",
+        "url": "index.html#/dock-menu",
+        "width": 232,
+        "height": 146,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
       }
     ],
     "security": {

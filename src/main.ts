@@ -39,8 +39,6 @@ async function bootstrap() {
     }
   }
   createApp(App).use(createPinia()).use(router).mount("#app");
-  await router.isReady();
-  if (isTauri()) await invoke("frontend_ready");
   if (import.meta.hot) import.meta.hot.dispose(() => { stopClose?.(); stopAppearance(); stopNoteColors(); disposeSettings(); });
 }
 void bootstrap();

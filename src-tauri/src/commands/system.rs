@@ -160,14 +160,6 @@ pub fn register_new_note_shortcut(app: tauri::AppHandle, state: State<'_, AppSta
 }
 
 #[tauri::command]
-pub fn frontend_ready(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() == "main" && !std::env::args().any(|arg| arg == "--background") {
-        window.show().map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn close_main_window(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let _guard = state.settings_save_lock.lock().await;
     let background = state.settings.read().map_err(|error| error.to_string())?.close_behavior == "background";
@@ -191,6 +183,112 @@ pub fn show_main_window(app: tauri::AppHandle, route: Option<String>) -> Result<
     }
     main.show().map_err(|error| error.to_string())?;
     main.set_focus().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn show_dock_context_menu(window: tauri::WebviewWindow, x: f64, y: f64, anchor_side: String) -> Result<(), String> {
+    if window.label() != "dock" || !x.is_finite() || !y.is_finite() {
+        return Err("invalid Dock menu origin".into());
+    }
+    let popup = window.app_handle().get_webview_window("dock-menu")
+        .ok_or_else(|| "Dock menu window is unavailable".to_string())?;
+    let (monitor, _) = resolve_window_monitor(&window, Some(&anchor_side))?;
+    let scale = monitor.scale_factor().max(0.01);
+    let unit = if cfg!(target_os = "macos") { 1.0 } else { scale };
+    let (origin_x, origin_y) = window_content_origin_unified(&window)?;
+    let work = monitor.work_area();
+    let divisor = scale / unit;
+    let work_area = RectF64 {
+        x: f64::from(work.position.x) / divisor,
+        y: f64::from(work.position.y) / divisor,
+        width: f64::from(work.size.width) / divisor,
+        height: f64::from(work.size.height) / divisor,
+    };
+    let bounds = dock_menu_bounds(work_area, origin_x + x * unit, origin_y + y * unit, unit, &anchor_side);
+    apply_monitor_bounds(&popup, bounds, scale)?;
+    popup.show().map_err(|error| error.to_string())?;
+    if let Err(error) = popup.set_focus() {
+        let _ = popup.hide();
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockMenuAction {
+    Dismiss,
+    CreateNote,
+    Reload,
+}
+
+#[tauri::command]
+pub fn dismiss_dock_context_menu(window: tauri::WebviewWindow, action: DockMenuAction) -> Result<(), String> {
+    if window.label() != "dock-menu" {
+        return Err("not the Dock menu window".into());
+    }
+    window.hide().map_err(|error| error.to_string())?;
+    let event = match action {
+        DockMenuAction::Dismiss => "dock:menu-closed",
+        DockMenuAction::CreateNote => {
+            window.emit_to("dock", "dock:menu-closed", ()).map_err(|error| error.to_string())?;
+            "dock:create-note"
+        }
+        DockMenuAction::Reload => "dock:reload-requested",
+    };
+    window.emit_to("dock", event, ()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn reload_dock_windows(window: tauri::WebviewWindow, prepared_windows: Vec<String>) -> Result<(), String> {
+    if window.label() != "dock" {
+        return Err("not the Dock window".into());
+    }
+    let app = window.app_handle().clone();
+    let mut panels = app.webview_windows().into_iter()
+        .filter(|(label, _)| label == "dock-panel" || label.starts_with("pinned-"))
+        .collect::<Vec<_>>();
+    if panels.iter().any(|(label, _)| !prepared_windows.contains(label)) {
+        return Err("an unprepared Dock panel is still open".into());
+    }
+    let side = app.state::<AppState>().settings.read().map_err(|error| error.to_string())?.dock_side.clone();
+    let was_visible = window.is_visible().map_err(|error| error.to_string())?;
+    let dock = window.clone();
+    let (done, placed) = tokio::sync::oneshot::channel();
+    window.run_on_main_thread(move || {
+        let result = dock.hide().map_err(|error| error.to_string())
+            .and_then(|()| resize_and_snap_dock_impl(&dock, &side, 104.0, 720.0));
+        let _ = done.send(result);
+    }).map_err(|error| error.to_string())?;
+    let result = async {
+        placed.await.map_err(|error| error.to_string())??;
+        // The normal panel is reused by the new rail; pinned windows are session-only.
+        panels.sort_by_key(|(label, _)| label != "dock-panel");
+        for (label, panel) in panels {
+            panel.hide().map_err(|error| error.to_string())?;
+            if label == "dock-panel" {
+                panel.reload().map_err(|error| error.to_string())?;
+            } else {
+                panel.destroy().map_err(|error| error.to_string())?;
+            }
+        }
+        window.reload().map_err(|error| error.to_string())
+    }.await;
+    if result.is_err() && was_visible {
+        let _ = window.show();
+    }
+    result
+}
+
+#[tauri::command]
+pub fn finish_dock_reload(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    if window.label() != "dock" {
+        return Err("not the Dock window".into());
+    }
+    if state.settings.read().map_err(|error| error.to_string())?.dock_enabled {
+        window.show().map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -284,6 +382,19 @@ pub(crate) fn select_monitor_index(
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(index, _)| index)
+}
+
+fn dock_menu_bounds(work: RectF64, x: f64, y: f64, unit: f64, anchor_side: &str) -> RectF64 {
+    let width = (232.0 * unit).min(work.width);
+    let height = (146.0 * unit).min(work.height);
+    let inset = 24.0 * unit;
+    let left = if anchor_side == "right" { x + inset - width } else { x - inset };
+    RectF64 {
+        x: left.clamp(work.x, work.x + work.width - width),
+        y: (y - inset).clamp(work.y, work.y + work.height - height),
+        width,
+        height,
+    }
 }
 
 fn scale_len(logical: f64, unit_scale: f64, round_units: bool) -> f64 {
@@ -644,13 +755,12 @@ fn placement_for_monitor(monitor: &tauri::Monitor, side: &str) -> DockPlacement 
     }
 }
 
-/// Place the Dock on the primary monitor before it is first shown at startup.
+/// Restore the starting Dock size and edge on the primary monitor.
 pub(crate) fn place_initial_dock(
     window: &tauri::WebviewWindow,
     anchor_side: &str,
-    logical_width: f64,
-    logical_height: f64,
 ) -> Result<(), String> {
+    let (logical_width, logical_height) = (104.0, 720.0);
     let monitor = window
         .primary_monitor()
         .map_err(|error| error.to_string())?
@@ -1861,6 +1971,16 @@ mod settings_tests {
         let restored = expanded_dock_bounds(monitors[0], 1.5, true, "right", 104.0, 650.0);
         assert_eq!(restored, expanded);
         assert_eq!(select_monitor_index(&monitors, restored, Some("right")), Some(0));
+    }
+
+    #[test]
+    fn dock_menu_stays_inside_the_selected_monitor_work_area() {
+        let left = RectF64 { x: 0.0, y: 0.0, width: 2560.0, height: 1528.0 };
+        let right = RectF64 { x: 2560.0, y: 24.0, width: 1920.0, height: 1008.0 };
+        let from_left = dock_menu_bounds(left, 2559.0, 1522.0, 1.5, "right");
+        assert_eq!(from_left, RectF64 { x: 2212.0, y: 1309.0, width: 348.0, height: 219.0 });
+        let from_right = dock_menu_bounds(right, 2561.0, 25.0, 1.0, "left");
+        assert_eq!(from_right, RectF64 { x: 2560.0, y: 24.0, width: 232.0, height: 146.0 });
     }
 
     #[test]

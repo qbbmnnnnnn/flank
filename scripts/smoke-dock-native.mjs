@@ -3,9 +3,11 @@
 // Prerequisite (see AGENTS.md): a second instance built from its own
 // CARGO_TARGET_DIR with a TAURI_CONFIG identifier override, launched with
 //   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333
-//   flank.exe --background
+//   WEBVIEW2_USER_DATA_FOLDER=<isolated temporary directory>
+//   flank.exe
 //
-//   node scripts/smoke-dock-native.mjs --port 9333 --pid <flank.exe pid> [--out <dir>]
+//   node scripts/smoke-dock-native.mjs --port 9333 --pid <flank.exe pid> [--out <dir>] [--reload-only]
+//   node scripts/smoke-dock-native.mjs --port 9333 --startup-only
 //
 // The script seeds a few notes in the smoke instance's own database, then runs
 // a hover sweep and a burst of rapid clicks while a PowerShell sampler records
@@ -24,12 +26,13 @@ const root = resolve(here, "..");
 const args = Object.fromEntries(process.argv.slice(2).map((argument, index, all) => (argument.startsWith("--") ? [argument.slice(2), all[index + 1]] : null)).filter(Boolean));
 const port = Number(args.port ?? 9333);
 const pid = Number(args.pid);
+const startupOnly = process.argv.includes("--startup-only");
+const reloadOnly = process.argv.includes("--reload-only");
 const out = resolve(args.out ?? join(process.env.TEMP ?? process.env.TEMP ?? ".", "opencode", `flank-dock-smoke-${Date.now()}`));
-if (!pid) {
-  console.error("Usage: node scripts/smoke-dock-native.mjs --port <cdp port> --pid <flank.exe pid> [--out dir]");
+if (!pid && !startupOnly) {
+  console.error("Usage: node scripts/smoke-dock-native.mjs --port <cdp port> [--pid <flank.exe pid> | --startup-only] [--out dir]");
   process.exit(2);
 }
-mkdirSync(out, { recursive: true });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const failures = [];
@@ -47,8 +50,12 @@ async function connect(url) {
   });
   let id = 0;
   const pending = new Map();
+  const logs = [];
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
+    if (message.method === 'Runtime.consoleAPICalled' && ['warning', 'error'].includes(message.params.type)) {
+      logs.push(message.params.args.map((arg) => arg.value ?? arg.description).join(' '));
+    }
     if (message.id && pending.has(message.id)) {
       const { resolve, reject } = pending.get(message.id);
       pending.delete(message.id);
@@ -64,6 +71,7 @@ async function connect(url) {
     });
   return {
     send,
+    logs,
     async evaluate(expression) {
       const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -95,15 +103,217 @@ async function waitFor(description, probe, timeout = 15000) {
 
 async function main() {
   console.log(`Connecting to the smoke instance on port ${port} ...`);
-  const list = await waitFor("the Dock and panel webviews", async () => {
+  const list = await waitFor("the Flank webviews", async () => {
     const all = await targets();
-    const dock = all.find((target) => target.url.includes("#/dock") && !target.url.includes("dock-panel"));
-    const panel = all.find((target) => target.url.includes("#/dock-panel"));
-    return dock && panel && { dock, panel };
+    const dock = all.find((target) => new URL(target.url).hash === "#/dock");
+    const panel = all.find((target) => new URL(target.url).hash === "#/dock-panel");
+    const mainWindow = dock && all.find((target) => {
+      const url = new URL(target.url);
+      return target.type === "page" && url.origin === new URL(dock.url).origin && url.pathname === "/" && url.hash === "#/";
+    });
+    return dock && panel && mainWindow && { dock, panel, mainWindow };
   });
   const dock = await connect(list.dock.webSocketDebuggerUrl);
   const panel = await connect(list.panel.webSocketDebuggerUrl);
-  await dock.evaluate(`document.querySelector('[data-control="add"]') !== null || new Promise((r) => setTimeout(() => r(document.querySelector('[data-control="add"]') !== null), 4000))`);
+  const mainWindow = await connect(list.mainWindow.webSocketDebuggerUrl);
+  const isVisible = (session) => session.evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:window|is_visible')`);
+  await waitFor("the Flank frontends to mount", async () =>
+    await dock.evaluate(`!!document.querySelector('.note-list .note-tab')`) &&
+    await mainWindow.evaluate(`!!document.querySelector('.library-app')`) &&
+    await panel.evaluate(`!!document.querySelector('.dock-panel-window')`));
+  check(await isVisible(dock), "Dock is visible at startup with default settings");
+  check(!(await isVisible(mainWindow)), "main window stays hidden after frontend startup");
+  check(!(await isVisible(panel)), "note panel stays hidden until requested");
+  if (startupOnly && !failures.length) {
+    await dock.evaluate(`document.querySelector('[data-control="settings"]').click()`);
+    await waitFor("the Dock settings button to open the main window", () => isVisible(mainWindow));
+    check(true, "Dock settings button opens the main window on request");
+    await mainWindow.evaluate(`window.__TAURI_INTERNALS__.invoke('close_main_window')`);
+    check(!(await isVisible(mainWindow)), "closing the main window returns it to the background");
+  }
+  if (reloadOnly && !failures.length) {
+    await dock.evaluate(`window.__dockSmokeBeforeReload = true`);
+    const menuTarget = await waitFor("Dock menu webview", async () => (await targets()).find((target) => new URL(target.url).hash === "#/dock-menu"));
+    const menu = await connect(menuTarget.webSocketDebuggerUrl);
+    await Promise.all([dock, panel, menu].map((session) => session.send('Runtime.enable')));
+    const openMenu = async (selector) => {
+      await dock.evaluate(`(() => {
+        const target = document.querySelector(${JSON.stringify(selector)});
+        const rect = target.getBoundingClientRect();
+        target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: Math.max(4, Math.min(innerWidth - 4, rect.left + rect.width / 2)), clientY: rect.top + rect.height / 2 }));
+      })()`);
+      await waitFor("the Dock menu to appear and focus its container", async () =>
+        await isVisible(menu) && await menu.evaluate(`document.hasFocus() && document.activeElement?.matches('[role=menu]')`));
+    };
+    const selectCreate = async (selector) => {
+      await openMenu(selector);
+      await menu.evaluate(`document.querySelector('[data-action="create-note"]').click()`);
+      await waitFor('the new-note editor to show and receive title focus', async () =>
+        !(await isVisible(menu)) && await isVisible(panel) && await panel.evaluate(`document.hasFocus() && document.activeElement?.matches('.editor-title')`));
+    };
+    await selectCreate('.note-tab');
+    check(true, 'the first menu action opens the focused new-note editor');
+    const draft = `Reload ${Date.now()}`;
+    await panel.evaluate(`(() => { const el = document.querySelector('.editor-title'); el.value = ${JSON.stringify(draft)}; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const selectReload = async (selector) => {
+      await openMenu(selector);
+      check(await menu.evaluate(`(() => {
+        const el = document.querySelector('.note-context-menu');
+        const items = [...el.querySelectorAll('[role=menuitem]')];
+        return items.map(item => item.dataset.action).join(',') === 'create-note,reload' &&
+          items.every(item => {
+            const icon = getComputedStyle(item.querySelector('svg'));
+            return icon.width === '20px' && icon.height === '20px' && icon.strokeWidth === '1.8px' &&
+              getComputedStyle(item).fontSize === '15px' && item.getBoundingClientRect().height >= 39;
+          }) && getComputedStyle(el).borderRadius === '14px' && getComputedStyle(el).boxShadow === 'none';
+      })()`), "Dock popup has two ordered actions, 20px icons and no shadow");
+      await menu.evaluate(`document.querySelector('[data-action="reload"]').click()`);
+      try {
+        await waitFor("the Dock WebView to reload and fade in", async () =>
+          await dock.evaluate(`!window.__dockSmokeBeforeReload && !!document.querySelector('.note-tab') && !document.querySelector('.dock-window.reload-reveal')`) && await isVisible(dock));
+      } catch (error) {
+        console.error('Reload state:', await dock.evaluate(`({ old: !!window.__dockSmokeBeforeReload, classes: document.querySelector('.dock-window')?.className, opacity: document.querySelector('.dock-window')?.style.opacity, marker: sessionStorage.getItem('flank:dock-reload') })`), { dockVisible: await isVisible(dock), menuVisible: await isVisible(menu), logs: [...dock.logs, ...panel.logs, ...menu.logs] });
+        throw error;
+      }
+    };
+    const watchFade = `(() => {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const sample = () => {
+        const rail = document.querySelector('.dock-window');
+        if (rail) {
+          const opacity = Number(getComputedStyle(rail).opacity);
+          if (opacity > 0 && opacity < 1) {
+            const phase = window.__dockSmokeBeforeReload ? 'out' : 'in';
+            sessionStorage.setItem('smoke:dock-fade-' + phase, '1');
+          }
+        }
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    })()`;
+    await dock.evaluate(watchFade);
+    let sawFadeIn = false;
+    let sampling = true;
+    const monitorFadeIn = (async () => {
+      while (sampling && !sawFadeIn) {
+        try {
+          sawFadeIn = await dock.evaluate(`(() => {
+            const rail = document.querySelector('.dock-window.reload-reveal');
+            if (!rail || window.__dockSmokeBeforeReload) return false;
+            const opacity = Number(getComputedStyle(rail).opacity);
+            return opacity > 0 && opacity < 1;
+          })()`);
+        } catch { /* The old renderer can disappear mid-sample. */ }
+        await sleep(16);
+      }
+    })();
+    try { await selectReload('.note-tab'); }
+    finally { sampling = false; await monitorFadeIn; }
+    if (!(await dock.evaluate(`matchMedia('(prefers-reduced-motion: reduce)').matches`))) {
+      check(await dock.evaluate(`sessionStorage.getItem('smoke:dock-fade-out') === '1'`), 'the outgoing Dock renders intermediate opacity frames');
+      check(sawFadeIn, 'the incoming Dock renders intermediate opacity frames');
+    }
+    check(await dock.evaluate(`Array.from(document.querySelectorAll('.note-tab')).some(tab => tab.getAttribute('aria-label')?.includes(${JSON.stringify(draft)}))`), "the draft is present after reload");
+    check(!(await isVisible(panel)) && !(await isVisible(mainWindow)), "reload keeps the note panel and main window hidden");
+    await dock.evaluate(`window.__dockSmokeBeforeReload = true; document.querySelector('[data-control="collapse"]').click()`);
+    await waitFor("the collapsed Dock animation to finish", () => dock.evaluate(`(() => {
+      return !!document.querySelector('.dock-window.collapsed[aria-busy="false"] .collapsed-launcher') && innerWidth <= 41;
+    })()`));
+    await selectCreate('.collapsed-launcher');
+    check(await dock.evaluate(`!!document.querySelector('.dock-window.collapsed')`), 'new note also opens from the collapsed launcher');
+    await selectReload('.collapsed-launcher');
+    check(await dock.evaluate(`!document.querySelector('.dock-window.collapsed')`), "reloading from the collapsed launcher restores the expanded Dock");
+    await menu.evaluate(`(() => {
+      const surface = document.querySelector('.dock-context-menu');
+      window.__smokeMenuSurface = surface;
+      window.__smokeMenuEntrance = { starts: 0, frames: [] };
+      surface.addEventListener('animationstart', () => {
+        window.__smokeMenuEntrance.starts += 1;
+        const sample = () => {
+          const opacity = Number(getComputedStyle(surface).opacity);
+          window.__smokeMenuEntrance.frames.push(opacity);
+          if (opacity < 1 && surface.classList.contains('is-open')) requestAnimationFrame(sample);
+        };
+        sample();
+      });
+    })()`);
+    await openMenu('.note-tab');
+    const styleItem = `(() => {
+      const item = document.querySelector('[role=menuitem]');
+      const style = getComputedStyle(item);
+      const rect = item.getBoundingClientRect();
+      return { focused: document.activeElement === item, outline: style.outlineStyle, background: style.backgroundColor, hovered: item.matches(':hover'), x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`;
+    await menu.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 });
+    await waitFor('menu entrance to settle', () => menu.evaluate(`getComputedStyle(document.querySelector('.dock-context-menu')).opacity === '1'`));
+    const entrance = await menu.evaluate(`({ ...window.__smokeMenuEntrance, reduced: matchMedia('(prefers-reduced-motion: reduce)').matches })`);
+    if (!entrance.reduced) {
+      check(entrance.starts === 1 && entrance.frames.some((opacity) => opacity > 0 && opacity < 1) && entrance.frames.every((opacity, index) => index === 0 || opacity >= entrance.frames[index - 1]), 'the menu fades in once with no opacity reversal');
+    }
+    const idle = await menu.evaluate(styleItem);
+    check(!idle.focused && idle.outline === 'none' && idle.background === 'rgba(0, 0, 0, 0)', 'mouse-open menu has no preselected item or blue focus ring');
+    check(await menu.evaluate(`window.__smokeMenuSurface === document.querySelector('.dock-context-menu')`), 'the menu surface stays mounted across repeated opens');
+    await menu.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: idle.x, y: idle.y });
+    await waitFor('the hovered menu item to change background', async () => {
+      const hovered = await menu.evaluate(styleItem);
+      return hovered.hovered && hovered.background !== idle.background && hovered.outline === 'none';
+    });
+    check(true, 'hover highlights the item with a background, without a focus ring');
+    await menu.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 });
+    await waitFor('hover highlight to clear', async () => (await menu.evaluate(styleItem)).background === idle.background);
+    await menu.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+    await waitFor('keyboard navigation to highlight the item without an outline', async () => {
+      const item = await menu.evaluate(styleItem);
+      return item.focused && item.outline === 'none' && item.background !== idle.background;
+    });
+    await menu.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+    await waitFor('ArrowDown to visit the reload action', () => menu.evaluate(`document.activeElement?.dataset.action === 'reload'`));
+    await menu.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await waitFor('ArrowUp to return to the new-note action', () => menu.evaluate(`document.activeElement?.dataset.action === 'create-note'`));
+    check(true, 'keyboard navigation highlights either action without a focus ring');
+    await menu.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor('Escape to dismiss the Dock menu', async () => !(await isVisible(menu)));
+    check(true, 'Escape closes the menu without reloading');
+
+    const invoke = (session, command, data = {}) => session.evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(data)})`);
+    const monitors = (await invoke(dock, 'plugin:window|available_monitors')).sort((a, b) => a.position.x - b.position.x);
+    if (monitors.length >= 2 && monitors[0].position.x !== monitors.at(-1).position.x) {
+      const priorSide = (await invoke(dock, 'get_settings')).dockSide;
+      try {
+        for (const [monitor, side] of [[monitors.at(-1), 'left'], [monitors[0], 'right']]) {
+          await invoke(dock, 'save_settings', { patch: { dockSide: side } });
+          await waitFor(`the Dock to apply ${side} alignment`, () => dock.evaluate(`!!document.querySelector('.dock-${side}')`));
+          await sleep(300);
+          const value = { Physical: { x: monitor.position.x + 150, y: monitor.position.y + 50 } };
+          await invoke(dock, 'plugin:window|set_position', { value });
+          await sleep(300);
+          await invoke(dock, 'resize_and_snap_dock', { anchorSide: side, logicalWidth: 104, logicalHeight: 720 });
+          const onEdge = async () => {
+            const pos = await invoke(dock, 'plugin:window|outer_position');
+            const size = await invoke(dock, 'plugin:window|outer_size');
+            return side === 'left' ? pos.x === monitor.position.x : pos.x + size.width === monitor.position.x + monitor.size.width;
+          };
+          await waitFor(`${side} side of monitor x=${monitor.position.x} to be set`, onEdge);
+          await dock.evaluate('window.__dockSmokeBeforeReload = true');
+          await selectReload('.note-tab');
+          check(await onEdge(), `reload stays on the ${side} edge of monitor x=${monitor.position.x} (scale ${monitor.scaleFactor})`);
+        }
+      } finally {
+        await invoke(dock, 'save_settings', { patch: { dockSide: priorSide } });
+      }
+    } else {
+      console.log('  skip  two horizontally arranged monitors are required for the seam check');
+    }
+    menu.close();
+  }
+  mainWindow.close();
+  if (startupOnly || reloadOnly || failures.length) {
+    dock.close();
+    panel.close();
+    if (failures.length) process.exitCode = 1;
+    return;
+  }
+  mkdirSync(out, { recursive: true });
 
   const tabCount = () => dock.evaluate(`document.querySelectorAll('.note-list .note-tab:not(.guide)').length`);
   const tabPoints = () => dock.evaluate(`[...document.querySelectorAll('.note-list .note-tab:not(.guide)')].map((tab) => { const r = tab.getBoundingClientRect(); return { x: Math.max(4, Math.min(window.innerWidth - 6, r.left + 18)), y: r.top + r.height / 2 }; })`);
@@ -213,12 +423,12 @@ async function main() {
   check(samples.length > 20, `sampler captured ${samples.length} state rows`);
   const hoverChanges = changes("dock", at("hover"), at("hover-end"));
   check(hoverChanges <= 12, `Dock region changed ${hoverChanges} times during a 1.6s hover sweep (per-frame chasing would be 40+)`);
-  const panelFull = samples.filter((row) => row.win === "panel" && row.visible && row.rgn && row.rgn[2] - row.rgn[0] >= 530 && row.rgn[3] - row.rgn[1] >= 680 && row.t > at("settled") - 150 && row.t < at("settled"));
+  const width = (rect) => rect[2] - rect[0];
+  const hasPaperRegion = (row) => row?.visible && row.rgn && width(row.rgn) < width(row.rect) * 0.85;
+  const panelFull = samples.filter((row) => row.win === "panel" && row.visible && !hasPaperRegion(row) && row.t > at("settled") - 150 && row.t < at("settled"));
   check(panelFull.length === 0, `panel region tightened after the burst (${panelFull.length} full-window rows right before settling)`);
   const settled = lastRow("panel", at("settled"));
-  const settledWinWidth = settled?.rect ? settled.rect[2] - settled.rect[0] : 536;
-  const settledRgnWidth = Array.isArray(settled?.rgn) ? settled.rgn[2] - settled.rgn[0] : Infinity;
-  check(settled?.visible && settledRgnWidth < settledWinWidth * 0.85, `panel region at rest is the paper, not the window (${settled?.rgn?.join(",")} inside ${settledWinWidth}px)`);
+  check(hasPaperRegion(settled), `panel region at rest is the paper, not the window (${settled?.rgn?.join(",")} inside ${settled ? width(settled.rect) : "?"}px)`);
   const closed = lastRow("panel", at("closed"));
   check(closed && !closed.visible, "panel window hidden after Escape");
   // Both windows set DWMWA_BORDER_COLOR = NONE (the panel on show, the Dock with

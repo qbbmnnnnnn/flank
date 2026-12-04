@@ -22,10 +22,12 @@ import {
   isMacOS,
   isTauriRuntime,
   listenOnWebview,
+  pinnedWindowLabel,
   type AnchorSide,
   type DockPanelDiscardPayload,
   type DockPanelOpenPayload,
   type DockRailResizePayload,
+  type DockReloadRequest,
   type Note,
   type PinnedPanelInitPayload,
   type PinnedPanelToggleModePayload,
@@ -99,6 +101,10 @@ let saveTimer: number | undefined;
 let saveStateTimer: number | undefined;
 let panelAnimation: gsap.core.Timeline | undefined;
 let imageDialogOpen = false;
+let titleComposing = false;
+const reloadLock = ref<string | null>(null);
+let unlistenReloadPrepare: (() => void) | undefined;
+let unlistenReloadCancel: (() => void) | undefined;
 let unlistenOpen: (() => void) | undefined;
 let unlistenClose: (() => void) | undefined;
 let unlistenFocus: (() => void) | undefined;
@@ -651,6 +657,36 @@ function flushSave(forceCreate = false): Promise<Note | null> {
   return saveQueue;
 }
 
+async function prepareReload({ requestId }: DockReloadRequest) {
+  const label = isPinnedWindow.value ? pinnedWindowLabel(pinnedNoteId.value) : "dock-panel";
+  const respond = (ready: boolean) => emitToDock(DOCK_BRIDGE.reloadResult, { requestId, label, ready });
+  if (reloadLock.value || imageDialogOpen || pinning.value || (mode.value === "edit" && (titleComposing || editorBody.value?.isComposing()))) {
+    await respond(false);
+    return;
+  }
+  reloadLock.value = requestId;
+  window.clearTimeout(saveTimer);
+  // Invalidate pending open/close continuations, not the editor or its save queue.
+  requestSeq += 1;
+  stopPanelMotion();
+  const paper = root.value?.querySelector<HTMLElement>(".note-panel");
+  if (paper && !isPinnedWindow.value) revealPanel(paper);
+  await nextTick();
+  await previewQueue;
+  await saveQueue;
+  if (reloadLock.value !== requestId) return;
+  const hasUnsavedDraft = () => {
+    if (mode.value !== "edit") return false;
+    const previous = draftTarget.value;
+    const body = draftBody.value;
+    if (!previous) return !!(draftTitle.value.trim() || body.trim());
+    const title = draftTitle.value.trim() || derivedTitle(body) || t('未命名便签');
+    return title !== previous.title || body !== previous.body || draftColor.value !== previous.color;
+  };
+  if (mode.value === "edit" && (hasUnsavedDraft() || saveState.value === "error")) await flushSave();
+  if (reloadLock.value === requestId) await respond(saveState.value !== "error" && !hasUnsavedDraft());
+}
+
 function discardEditorState() {
   editorGeneration += 1;
   window.clearTimeout(saveTimer);
@@ -692,8 +728,9 @@ function editNote() {
 }
 
 async function finishEditing(isStale: () => boolean = () => false) {
+  if (reloadLock.value) return;
   const saved = await flushSave();
-  if (isStale() || saveState.value === "error") return;
+  if (reloadLock.value || isStale() || saveState.value === "error") return;
   if (!saved) {
     if (isPinnedWindow.value) {
       if (activeNote.value) {
@@ -737,6 +774,10 @@ function updateColor(color: NoteColorId) {
   scheduleSave();
 }
 
+function setTitleComposing(composing: boolean) {
+  titleComposing = composing;
+}
+
 function onTitleKeydown(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Enter') {
@@ -746,7 +787,7 @@ function onTitleKeydown(event: KeyboardEvent) {
 }
 
 function onWindowKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return;
+  if (reloadLock.value || event.isComposing || event.keyCode === 229) return;
   if (event.key === "Escape") {
     if (isPinnedWindow.value) {
       if (mode.value === "edit") void finishEditing();
@@ -850,17 +891,27 @@ onMounted(async () => {
     hitRegion = observePanelHitRegion(root.value);
   }
 
+  const whileEditable = <T,>(handler: (payload: T) => Promise<void>) => (payload: T) => {
+    if (!reloadLock.value) void handler(payload);
+  };
   if (isPinnedWindow.value) {
-    unlistenPinnedInit = await listenOnWebview<PinnedPanelInitPayload>(DOCK_BRIDGE.pinnedInit, (payload) => void applyPinnedInit(payload));
-    unlistenPinnedToggleMode = await listenOnWebview<PinnedPanelToggleModePayload>(DOCK_BRIDGE.pinnedToggleMode, (payload) => void handlePinnedToggleMode(payload));
-    unlistenPinnedVisibility = await listenOnWebview<PinnedPanelVisibilityPayload>(DOCK_BRIDGE.pinnedVisibility, (payload) => void handlePinnedVisibility(payload));
-    unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
+    unlistenPinnedInit = await listenOnWebview(DOCK_BRIDGE.pinnedInit, whileEditable(applyPinnedInit));
+    unlistenPinnedToggleMode = await listenOnWebview(DOCK_BRIDGE.pinnedToggleMode, whileEditable(handlePinnedToggleMode));
+    unlistenPinnedVisibility = await listenOnWebview(DOCK_BRIDGE.pinnedVisibility, whileEditable(handlePinnedVisibility));
   } else {
-    unlistenOpen = await listenOnWebview<DockPanelOpenPayload>(DOCK_BRIDGE.open, (payload) => void handleOpen(payload));
-    unlistenClose = await listenOnWebview<{ immediate?: boolean } | null>(DOCK_BRIDGE.close, (payload) => void handleClose(payload));
+    unlistenOpen = await listenOnWebview(DOCK_BRIDGE.open, whileEditable(handleOpen));
+    unlistenClose = await listenOnWebview(DOCK_BRIDGE.close, whileEditable(handleClose));
     unlistenRailResize = await listenOnWebview<DockRailResizePayload>(DOCK_BRIDGE.railResize, (payload) => { railWidth.value = payload.railWidth; });
-    unlistenDiscard = await listenOnWebview<DockPanelDiscardPayload>(DOCK_BRIDGE.discard, (payload) => void handleDiscard(payload));
   }
+  unlistenDiscard = await listenOnWebview(DOCK_BRIDGE.discard, whileEditable(handleDiscard));
+  unlistenReloadCancel = await listenOnWebview<DockReloadRequest>(DOCK_BRIDGE.reloadCancel, ({ requestId }) => {
+    if (reloadLock.value !== requestId) return;
+    reloadLock.value = null;
+    if (saveState.value === "typing") scheduleSave();
+  });
+  unlistenReloadPrepare = await listenOnWebview<DockReloadRequest>(DOCK_BRIDGE.reloadPrepare, (request) => {
+    void prepareReload(request).catch((error) => console.error("Unable to prepare Dock panel for reload", error));
+  });
   window.addEventListener("keydown", onWindowKeydown);
 
   try {
@@ -937,6 +988,9 @@ onUnmounted(() => {
   unlistenPinnedInit?.();
   unlistenPinnedToggleMode?.();
   unlistenPinnedVisibility?.();
+  unlistenReloadPrepare?.();
+  unlistenReloadCancel?.();
+  reloadLock.value = null;
   hitRegion.dispose();
   window.removeEventListener("keydown", onWindowKeydown);
   stopPanelMotion();
@@ -945,7 +999,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main ref="root" class="dock-panel-window" :class="[`dock-${side}`, { open, 'edge-staged': edgeStaged, macos: macOS, 'pinned-window': isPinnedWindow }]" :style="{ '--dock-rail': `${railWidth}px` }">
+  <main ref="root" class="dock-panel-window" :class="[`dock-${side}`, { open, 'edge-staged': edgeStaged, macos: macOS, 'pinned-window': isPinnedWindow }]" :style="{ '--dock-rail': `${railWidth}px` }" :inert.attr="reloadLock ? 'true' : undefined">
     <button v-if="open && !isPinnedWindow" class="panel-dismiss-layer" type="button" :aria-label="t('关闭便签')" @click="requestClose"></button>
     <article v-if="open && mode !== 'closed'" class="note-panel" :class="[mode, { placeholder: isPlaceholder, pinned: isPinnedWindow }]" :style="paperStyle">
       <template v-if="mode === 'preview' && activeNote">
@@ -1003,7 +1057,7 @@ onUnmounted(() => {
             ><Check :size="16" :stroke-width="2" /></button>
           </div>
         </header>
-        <input v-model="draftTitle" class="editor-title" maxlength="28" :placeholder="t('标题')" @input="scheduleSave" @keydown="onTitleKeydown">
+        <input v-model="draftTitle" class="editor-title" maxlength="28" :placeholder="t('标题')" @input="scheduleSave" @keydown="onTitleKeydown" @compositionstart="setTitleComposing(true)" @compositionend="setTitleComposing(false)">
         <div class="editor-body-shell">
           <MarkdownEditor ref="editorBody" :key="editorSession" class="editor-body" :model-value="draftBody" @update:model-value="updateBody" />
         </div>

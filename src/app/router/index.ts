@@ -14,6 +14,11 @@ export const router = createRouter({
       component: () => import("../../features/dock/DockView.vue"),
     },
     {
+      path: "/dock-menu",
+      name: "dock-menu",
+      component: () => import("../../features/dock/DockMenuView.vue"),
+    },
+    {
       path: "/dock-panel",
       name: "dock-panel",
       component: () => import("../../features/dock/DockPanelView.vue"),

@@ -39,6 +39,15 @@ export interface DockPanelDiscardedPayload {
   requestId: string;
 }
 
+export interface DockReloadRequest {
+  requestId: string;
+}
+
+export interface DockReloadResult extends DockReloadRequest {
+  label: string;
+  ready: boolean;
+}
+
 export interface DockRailResizePayload {
   railWidth: number;
 }
@@ -104,6 +113,11 @@ export const DOCK_BRIDGE = {
   shown: "dock:shown",
   railResize: "dock:rail-resize",
   nativePointer: "dock:native-pointer",
+  menuClosed: "dock:menu-closed",
+  reloadRequested: "dock:reload-requested",
+  reloadPrepare: "dock-panel:reload-prepare",
+  reloadResult: "dock-panel:reload-result",
+  reloadCancel: "dock-panel:reload-cancel",
 } as const;
 
 export function isTauriRuntime(): boolean {

@@ -32,6 +32,7 @@ onBeforeUnmount(() => { view?.destroy(); view = undefined; });
 defineExpose({
   focusStart: () => { if (view) focusStart(view); },
   requestMeasure: () => view?.requestMeasure(),
+  isComposing: () => view?.composing ?? false,
   insertTask: () => { if (view) insertTask(view); },
   insertLink: () => { if (view) insertLink(view); },
   insertImage: async () => {

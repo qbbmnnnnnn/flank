@@ -23,6 +23,7 @@ import {
   type DockPanelDiscardedPayload,
   type DockPanelPinRequestPayload,
   type DockPanelSavePayload,
+  type DockReloadResult,
   type Note,
   type PinnedPanelFocusPayload,
   type PinnedPanelInitPayload,
@@ -31,6 +32,9 @@ import {
 import { notePaperStyle } from "../../services/noteColorService";
 import { createNoteSortable, moveItem } from "../notes/sortable";
 
+const reloadMarker = "flank:dock-reload";
+const arrivingFromReload = isTauriRuntime() && sessionStorage.getItem(reloadMarker) === "1";
+const waitingForReloadReveal = ref(arrivingFromReload && !isReducedMotion());
 const root = ref<HTMLElement | null>(null);
 const noteList = ref<HTMLElement | null>(null);
 const macOS = isMacOS();
@@ -96,6 +100,13 @@ let noteListObserver: ResizeObserver | undefined;
 /** Owns the Windows window region; refreshed explicitly after entrance animations. */
 let hitRegion: DockHitRegionController | undefined;
 let pendingCloseTimer: number | undefined;
+let contextMenuOpen = false;
+let reloadingDock = false;
+let pinTransfers = 0;
+let unlistenReloadRequested: (() => void) | undefined;
+let unlistenMenuClosed: (() => void) | undefined;
+let receiveReloadResult: ((result: DockReloadResult) => void) | undefined;
+let unlistenReloadResult: (() => void) | undefined;
 let unlistenPanelSave: (() => void) | undefined;
 let unlistenPanelDiscarded: (() => void) | undefined;
 let unlistenPanelBlurred: (() => void) | undefined;
@@ -209,7 +220,7 @@ function applyPlacementMetrics(placement: DockPlacement | null | undefined) {
 }
 
 function syncDockForScaleChange() {
-  if (disposed) return;
+  if (disposed || reloadingDock) return;
   if (dockTransitioning.value || collapsedDragging.value) {
     scaleRefreshPending = true;
     return;
@@ -220,7 +231,7 @@ function syncDockForScaleChange() {
 }
 
 function resizeDock(force = false) {
-  if ((dockCollapsed.value || dockTransitioning.value) && !force) return layoutQueue;
+  if (reloadingDock || ((dockCollapsed.value || dockTransitioning.value) && !force)) return layoutQueue;
   // A pass reads the layout when it runs, so one queued pass serves every
   // request made before it starts: a burst of setting changes resizes once.
   if (resizeQueued) return layoutQueue;
@@ -322,6 +333,7 @@ function hideDockPanel() {
 }
 
 async function openNote(note: Note) {
+  if (reloadingDock) return;
   const isPlaceholder = note.id === GUIDE_NOTE_ID;
   if (!isPlaceholder && isPinned(note.id)) {
     if (panelOpen.value) await closePanel();
@@ -367,6 +379,7 @@ async function toggleNewNote() {
 }
 
 async function createNote() {
+  if (reloadingDock) return;
   if (isNewNotePending.value) {
     window.clearTimeout(pendingCloseTimer);
     const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
@@ -387,7 +400,7 @@ async function createNote() {
 }
 
 async function closePanel(immediate = false) {
-  if (!panelOpen.value) return;
+  if (reloadingDock || !panelOpen.value) return;
   window.clearTimeout(pendingCloseTimer);
   suppressBlurUntil = Date.now() + 260;
   panelOpen.value = false;
@@ -403,11 +416,21 @@ async function closePanel(immediate = false) {
   }
   // Give the panel's exit animation time to run before hiding the native window.
   window.setTimeout(() => {
-    if (panelToken === token) hideDockPanel();
+    if (!reloadingDock && panelToken === token) hideDockPanel();
   }, 240);
 }
 
 async function onPanelPinRequest(payload: DockPanelPinRequestPayload) {
+  if (reloadingDock) return;
+  pinTransfers += 1;
+  try {
+    await pinNote(payload);
+  } finally {
+    pinTransfers -= 1;
+  }
+}
+
+async function pinNote(payload: DockPanelPinRequestPayload) {
   const note = payload.note;
   if (!note || note.id === GUIDE_NOTE_ID) return;
   const index = notes.value.findIndex((item) => item.id === note.id);
@@ -603,7 +626,7 @@ async function prepareOpenNoteMutation(note: Note): Promise<Note> {
 }
 
 function onPanelBlurred() {
-  if (Date.now() < suppressBlurUntil) return;
+  if (contextMenuOpen || reloadingDock || Date.now() < suppressBlurUntil) return;
   if (!panelOpen.value) return;
   window.clearTimeout(pendingCloseTimer);
   pendingCloseTimer = window.setTimeout(() => void closePanel(), 180);
@@ -946,14 +969,16 @@ async function reorderDockNotes(oldIndex: number, newIndex: number) {
     setupNoteSortable();
     return;
   }
+  if (reloadingDock) return;
+  const native = isTauriRuntime();
+  reorderInFlight = native;
   notes.value = reordered;
   await nextTick();
   setupQuickSetters();
   applyPinnedRestTransforms();
   setupNoteSortable();
   updateScrollEdges();
-  if (!isTauriRuntime()) return;
-  reorderInFlight = true;
+  if (!native) return;
   try {
     await noteService.reorder({ noteIds: reordered.map((note) => note.id) });
   } catch {
@@ -982,7 +1007,7 @@ function onTabClick(note: Note, event: MouseEvent) {
 /** Archive or delete from the quick actions. Repeated clicks on a note whose
  *  mutation is still in flight are ignored instead of racing it to a conflict. */
 async function mutateNote(note: Note, kind: "archive" | "delete") {
-  if (mutatingNotes.has(note.id)) return;
+  if (reloadingDock || mutatingNotes.has(note.id)) return;
   mutatingNotes.add(note.id);
   // Pressing a quick action activates the rail window, which blurs the panel.
   // Like pressing the tab itself, that is not an outside click.
@@ -1033,7 +1058,7 @@ async function animateVisibility(
 }
 
 async function collapseDock() {
-  if (dockCollapsed.value || dockTransitioning.value) return;
+  if (reloadingDock || dockCollapsed.value || dockTransitioning.value) return;
   dockTransitioning.value = true;
   const releaseRegion = hitRegion?.hold();
   await closePanel();
@@ -1148,7 +1173,7 @@ async function restoreExpandedWindow() {
 }
 
 async function expandDock() {
-  if (!dockCollapsed.value) return;
+  if (reloadingDock || !dockCollapsed.value) return;
   // The launcher is clickable the moment it starts fading in, before the
   // collapse has let go. Remember the request instead of dropping it.
   if (dockTransitioning.value) {
@@ -1210,7 +1235,7 @@ async function waitForPrimaryMouseRelease() {
 }
 
 async function onCollapsedPointerDown(event: PointerEvent) {
-  if (event.button !== 0 || collapsedDragging.value) return;
+  if (event.button !== 0 || collapsedDragging.value || reloadingDock) return;
   if (dockTransitioning.value) {
     expandRequested = true;
     return;
@@ -1281,11 +1306,107 @@ async function openSettings() {
   }
 }
 
+async function showReloadWarning(text: string) {
+  try {
+    const { message } = await import("@tauri-apps/plugin-dialog");
+    await message(text, { title: t('便签栏'), kind: "warning" });
+  } catch (error) {
+    console.error("Unable to show Dock warning", error);
+  }
+}
+
+async function fadeReload(element: HTMLElement, from: number, to: number, duration: number) {
+  if (isReducedMotion() || !element.animate) {
+    await animateVisibility(element, { opacity: to, duration: duration / 1000 });
+    return;
+  }
+  const fade = element.animate([{ opacity: from }, { opacity: to }], {
+    duration, easing: to === 0 ? "ease-in" : "ease-out", fill: "both",
+  });
+  // Keep the final opacity in place until the native window is hidden or revealed.
+  await fade.finished;
+  element.style.opacity = String(to);
+  fade.cancel();
+}
+
+async function reloadDock() {
+  if (reloadingDock || disposed) return;
+  reloadingDock = true;
+  window.clearTimeout(pendingCloseTimer);
+  const requestId = crypto.randomUUID();
+  let labels: string[] = [];
+  let timer: number | undefined;
+  try {
+    if (dockTransitioning.value || collapsedDragging.value || sorting.value || reorderInFlight || pinTransfers || mutatingNotes.size) {
+      throw new Error("Dock operation in progress");
+    }
+    const [{ invoke }, { getAllWebviewWindows }] = await Promise.all([
+      import("@tauri-apps/api/core"), import("@tauri-apps/api/webviewWindow"),
+    ]);
+    labels = (await getAllWebviewWindows()).map(({ label }) => label)
+      .filter((label) => label === "dock-panel" || label.startsWith("pinned-"));
+    if (!labels.includes("dock-panel")) throw new Error("Dock panel missing");
+    await new Promise<void>((resolve, reject) => {
+      const waiting = new Set(labels);
+      timer = window.setTimeout(() => reject(new Error("Dock reload preparation timed out")), 5000);
+      receiveReloadResult = (result) => {
+        if (result.requestId !== requestId || !waiting.delete(result.label)) return;
+        if (!result.ready) reject(new Error("Dock panel is not ready to reload"));
+        else if (!waiting.size) void layoutQueue.then(resolve, reject);
+      };
+      for (const label of labels) void emitToWindow(label, DOCK_BRIDGE.reloadPrepare, { requestId }).catch(reject);
+    });
+    window.clearTimeout(timer);
+    if (disposed || !root.value) throw new Error("Dock unmounted");
+    await fadeReload(root.value, 1, 0, 180);
+    sessionStorage.setItem(reloadMarker, "1");
+    await invoke("reload_dock_windows", { preparedWindows: labels });
+  } catch (error) {
+    sessionStorage.removeItem(reloadMarker);
+    if (root.value) gsap.set(root.value, { clearProps: "opacity" });
+    await Promise.allSettled(labels.map((label) => emitToWindow(label, DOCK_BRIDGE.reloadCancel, { requestId })));
+    console.warn("Dock reload canceled", error);
+    await showReloadWarning(t('未能重新加载 Dock。请确认便签已保存、关闭文件选择器或完成当前操作后重试。'));
+  } finally {
+    window.clearTimeout(timer);
+    receiveReloadResult = undefined;
+    reloadingDock = false;
+  }
+}
+
+function onDockMenuClosed() {
+  contextMenuOpen = false;
+  suppressBlurUntil = Date.now() + 260;
+}
+
+async function openDockContextMenu(event: MouseEvent) {
+  if (!isTauriRuntime() || reloadingDock || dockTransitioning.value || collapsedDragging.value || !unlistenReloadRequested) return;
+  window.clearTimeout(pendingCloseTimer);
+  contextMenuOpen = true;
+  const rect = (event.target instanceof Element ? event.target : root.value)?.getBoundingClientRect();
+  const keyboard = event.clientX === 0 && event.clientY === 0 && event.button !== 2;
+  const x = keyboard && rect ? rect.left + rect.width / 2 : event.clientX;
+  const y = keyboard && rect ? rect.top + rect.height / 2 : event.clientY;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("show_dock_context_menu", { x, y, anchorSide: side.value });
+  } catch (error) {
+    onDockMenuClosed();
+    console.warn("Unable to open Dock menu", error);
+    await showReloadWarning(t('无法打开 Dock 菜单，请重试。'));
+  }
+}
+
 function onRootKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") void closePanel();
 }
 
 function onRootPointerDown(event: PointerEvent) {
+  if (event.button === 2) {
+    window.clearTimeout(pendingCloseTimer);
+    suppressBlurUntil = Date.now() + 260;
+  }
+  if (event.button !== 0) return;
   const target = event.target as HTMLElement;
   const onNote = target.closest(".note-tab");
   // Pressing a tab (or its quick actions) activates the rail window, which
@@ -1328,7 +1449,7 @@ onMounted(async () => {
     noteListObserver = new ResizeObserver(updateScrollEdges);
     noteListObserver.observe(noteList.value);
   }
-  if (root.value) {
+  if (root.value && !arrivingFromReload) {
     context = gsap.context(() => {
       media = gsap.matchMedia();
       media.add("(prefers-reduced-motion: no-preference)", () => {
@@ -1346,6 +1467,12 @@ onMounted(async () => {
     }, root.value);
   }
 
+  unlistenReloadResult = await listenOnWebview<DockReloadResult>(DOCK_BRIDGE.reloadResult, (result) => receiveReloadResult?.(result));
+  unlistenMenuClosed = await listenOnWebview(DOCK_BRIDGE.menuClosed, onDockMenuClosed);
+  unlistenReloadRequested = await listenOnWebview(DOCK_BRIDGE.reloadRequested, () => {
+    onDockMenuClosed();
+    void reloadDock();
+  });
   unlistenPanelSave = await listenOnWebview<DockPanelSavePayload>(DOCK_BRIDGE.save, onPanelSave);
   unlistenPanelDiscarded = await listenOnWebview<DockPanelDiscardedPayload>(DOCK_BRIDGE.discarded, onPanelDiscarded);
   unlistenPanelBlurred = await listenOnWebview<null>(DOCK_BRIDGE.blurred, onPanelBlurred);
@@ -1364,6 +1491,23 @@ onMounted(async () => {
     unlistenNativePointer = await listenOnWebview<DockNativePointerEvent>(DOCK_BRIDGE.nativePointer, onNativePointer);
   }
 
+  if (arrivingFromReload && root.value) {
+    sessionStorage.removeItem(reloadMarker);
+    await layoutQueue;
+    hitRegion?.refresh();
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("finish_dock_reload");
+    } catch (error) {
+      console.error("Unable to show the reloaded Dock", error);
+    }
+    if (root.value) {
+      await fadeReload(root.value, 0, 1, 240);
+      waitingForReloadReveal.value = false;
+      await nextTick();
+      if (root.value) gsap.set(root.value, { clearProps: "opacity" });
+    }
+  }
 });
 
 onUnmounted(() => {
@@ -1379,6 +1523,9 @@ onUnmounted(() => {
   noteListObserver?.disconnect();
   hitRegion?.dispose();
   hitRegion = undefined;
+  unlistenMenuClosed?.();
+  unlistenReloadRequested?.();
+  unlistenReloadResult?.();
   unlistenPanelSave?.();
   unlistenPanelDiscarded?.();
   pendingDiscards.forEach(({ reject, timer }) => {
@@ -1416,7 +1563,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main ref="root" class="dock-window" :class="[`dock-${side}`, { 'screen-compact': compact, collapsed: dockCollapsed }]" :style="{ '--screen-height': `${screenHeight}px`, '--list-target': `${listTargetHeight}px`, '--note-gap': `${layout.gap}px`, '--note-margin-top': `${layout.marginTop}px`, '--note-height': `${layout.noteHeight}px`, '--title-size': `${layout.titleSize}px`, '--rail': `${layout.railWidth}px`, '--tab-width': `${layout.tabWidth}px`, '--tab-margin': `${layout.tabMargin}px`, '--spine': `${layout.spineOffset}px`, '--title-width': `${layout.titleWidth}px`, '--action-btn': `${layout.actionBtn}px`, '--action-icon': `${layout.actionIcon}px`, '--action-gap': `${layout.actionGap}px`, '--action-edge': `${layout.actionEdge}px`, '--action-spine': `${layout.actionSpine}px` }" @keydown="onRootKeydown" @pointerdown="onRootPointerDown">
+  <main ref="root" class="dock-window" :class="[`dock-${side}`, { 'screen-compact': compact, collapsed: dockCollapsed, 'reload-reveal': waitingForReloadReveal }]" :style="{ '--screen-height': `${screenHeight}px`, '--list-target': `${listTargetHeight}px`, '--note-gap': `${layout.gap}px`, '--note-margin-top': `${layout.marginTop}px`, '--note-height': `${layout.noteHeight}px`, '--title-size': `${layout.titleSize}px`, '--rail': `${layout.railWidth}px`, '--tab-width': `${layout.tabWidth}px`, '--tab-margin': `${layout.tabMargin}px`, '--spine': `${layout.spineOffset}px`, '--title-width': `${layout.titleWidth}px`, '--action-btn': `${layout.actionBtn}px`, '--action-icon': `${layout.actionIcon}px`, '--action-gap': `${layout.actionGap}px`, '--action-edge': `${layout.actionEdge}px`, '--action-spine': `${layout.actionSpine}px` }" :aria-busy="dockTransitioning || waitingForReloadReveal" @keydown="onRootKeydown" @pointerdown="onRootPointerDown" @contextmenu.prevent="openDockContextMenu">
     <aside v-show="!dockCollapsed" class="dock-rail" :class="{ 'controls-visible': controlsVisible }" :aria-label="t('便签栏')" @pointermove="onRailMove" @pointerleave="onRailLeave">
       <div class="rail-controls rail-controls-top"><button class="adaptive-control" data-control="collapse" type="button" :aria-label="t('收起便签栏')" @click="collapseDock"><Minimize2 :size="18" :stroke-width="1.8" /></button></div>
       <div class="note-list-shell" :class="{ 'overflow-top': canScrollUp, 'overflow-bottom': canScrollDown }">
@@ -1436,6 +1583,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.dock-window.reload-reveal { opacity: 0; }
 .dock-window{--rail:104px;--tab-width:88px;--tab-margin:-48px;--spine:42px;--title-width:36px;--note-height:126px;--title-size:16px;--action-btn:26px;--action-icon:14px;--action-gap:7px;--action-edge:6px;--action-spine:7px;--ease:cubic-bezier(.22,1,.36,1);width:100vw;height:100vh;position:relative;overflow:hidden;color:#29262b;background:transparent;pointer-events:none;user-select:none;-webkit-user-select:none;font-family:var(--note-font,"Noty Display","Microsoft YaHei",Geist,"Segoe UI",sans-serif)}.dock-window svg,.note-tab,.paper,.collapsed-launcher img{-webkit-user-drag:none}.note-tab,.rail-controls>button,.collapsed-launcher{pointer-events:auto}.dock-rail{position:absolute;z-index:5;top:50%;right:0;width:var(--rail);height:calc(var(--list-target) + 160px);padding:3px 0;display:flex;flex-direction:column;align-items:flex-end;transform:translateY(-50%);perspective:700px;pointer-events:none}.dock-left .dock-rail{left:0;right:auto;align-items:flex-start}
 .note-list-shell{position:relative;width:100%;min-height:0;height:var(--list-target);flex:0 0 var(--list-target);overflow:hidden;pointer-events:none}.note-list{width:100%;height:100%;max-height:none;padding:14px 0;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;gap:var(--note-gap);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scroll-behavior:smooth;scrollbar-width:none}.note-list::-webkit-scrollbar{display:none}.dock-left .note-list{align-items:flex-start}.note-tab{position:relative;width:var(--tab-width);height:var(--note-height);flex:0 0 var(--note-height);margin:0 var(--tab-margin) 0 0;padding:0;border:0;color:#302c2e;background:transparent;cursor:pointer;transform-origin:right center;will-change:transform;rotate:var(--tilt,0deg)}.note-tab+.note-tab{margin-top:var(--note-margin-top)}.dock-left .note-tab{margin-right:0;margin-left:var(--tab-margin);transform-origin:left center}.note-tab:nth-child(1){--tilt:-1.8deg;z-index:1}.note-tab:nth-child(2){--tilt:.9deg;z-index:2}.note-tab:nth-child(3){--tilt:-1.1deg;z-index:3}.note-tab:nth-child(4){--tilt:1.25deg;z-index:4}.note-tab:nth-child(5){--tilt:-1.35deg;z-index:5}.note-tab:nth-child(n+6){--tilt:-1deg}.note-tab.pinned{z-index:10}.note-tab.nearest,.note-tab.active,.note-tab:hover,.note-tab.note-sort-chosen{z-index:12}.note-list.sorting{cursor:grabbing}.note-tab.note-sort-chosen .paper{transform:scale(1.04);filter:brightness(1.055);box-shadow:0 14px 30px rgba(0,0,0,.18)}.note-tab.note-sort-ghost{opacity:.18}.note-tab.note-sort-drag .paper{filter:brightness(1.065);box-shadow:0 18px 34px rgba(0,0,0,.22)}.paper{position:absolute;inset:0;overflow:hidden;display:block;border-radius:18px 0 0 18px;background:var(--paper);box-shadow:none;transition:filter .2s ease,transform .2s var(--ease),box-shadow .2s var(--ease)}.note-tab:hover .paper,.note-tab.pinned .paper{filter:brightness(1.045);box-shadow:none}.dock-left .paper{border-radius:0 18px 18px 0;box-shadow:none}.paper::after{content:"";position:absolute;inset:0;background:linear-gradient(145deg,rgba(255,255,255,.3),transparent 40%,rgba(60,45,30,.05));pointer-events:none}.paper::before{content:"";position:absolute;z-index:2;top:9px;bottom:9px;right:calc(100% - var(--spine));border-right:1px dashed rgba(72,58,43,.2)}.title{position:absolute;z-index:3;left:0;top:9px;bottom:9px;width:var(--title-width);display:grid;place-items:center;writing-mode:vertical-rl;text-orientation:upright;color:var(--paper-ink,rgb(47,42,40));font-size:var(--title-size);font-weight:700;letter-spacing:.04em;overflow:hidden;text-overflow:ellipsis}.dock-left .title{left:auto;right:0}
 .quick-actions{position:absolute;z-index:4;top:0;bottom:0;right:var(--action-edge);left:calc(var(--spine) + var(--action-spine));display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--action-gap);opacity:0;transform:translateX(7px) scale(.92);pointer-events:none;transition:opacity .16s ease,transform .22s var(--ease)}.dock-left .quick-actions{left:var(--action-edge);right:auto;transform:translateX(-7px) scale(.92)}.note-tab.actions .quick-actions{opacity:1;transform:none}.quick-actions button{width:var(--action-btn);height:var(--action-btn);padding:0;display:grid;place-items:center;border:0;border-radius:9px;color:var(--paper-ink-soft,rgba(52,45,44,.63));background:transparent;pointer-events:none;cursor:pointer;transition:color .18s ease,background .18s ease,transform .2s var(--ease)}.note-tab.actions .quick-actions button{pointer-events:auto}.quick-actions svg{width:var(--action-icon);height:var(--action-icon);fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.quick-actions button:hover{color:#fff;transform:scale(1.06)}.quick-actions button:hover:first-child{background:#5b92e8;box-shadow:none}.quick-actions button:hover:last-child{background:#ef6262;box-shadow:none}

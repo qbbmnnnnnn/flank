@@ -752,6 +752,7 @@ export const tauriWindow = () => ({
 });
 export const tauriDpi = () => ({ LogicalSize, LogicalPosition, PhysicalPosition, PhysicalSize });
 export const tauriWebviewWindow = () => ({
+  getAllWebviewWindows: () => Promise.resolve([...bridge.windows.values()]),
   WebviewWindow: {
     getByLabel: (label: string) => Promise.resolve(bridge.windows.has(label) ? bridge.window(label) : null),
   },

@@ -313,26 +313,17 @@ pub fn run() {
                 crate::macos_dock::install(&dock)?;
                 crate::commands::system::install_frameless_dock_window(&dock)
                     .map_err(std::io::Error::other)?;
-                crate::commands::system::place_initial_dock(
-                    &dock,
-                    &settings.dock_side,
-                    104.0,
-                    720.0,
-                )
-                .map_err(std::io::Error::other)?;
+                crate::commands::system::place_initial_dock(&dock, &settings.dock_side)
+                    .map_err(std::io::Error::other)?;
                 if settings.dock_enabled {
                     dock.show()?;
                 }
             }
 
-            if let Some(panel) = app.get_webview_window("dock-panel") {
-                crate::commands::system::install_frameless_dock_window(&panel)
-                    .map_err(std::io::Error::other)?;
-            }
-
-            if std::env::args().any(|argument| argument == "--background") {
-                if let Some(main) = app.get_webview_window("main") {
-                    main.hide()?;
+            for label in ["dock-panel", "dock-menu"] {
+                if let Some(window) = app.get_webview_window(label) {
+                    crate::commands::system::install_frameless_dock_window(&window)
+                        .map_err(std::io::Error::other)?;
                 }
             }
 
@@ -367,13 +358,16 @@ pub fn run() {
             crate::commands::notes::permanently_delete_note,
             crate::commands::system::get_app_info,
             crate::commands::system::get_settings,
-            crate::commands::system::frontend_ready,
             crate::commands::system::close_main_window,
             crate::commands::system::save_settings,
             crate::commands::system::show_main_window,
             crate::commands::system::new_note_shortcut_registered,
             crate::commands::system::register_new_note_shortcut,
             crate::commands::system::toggle_dock_window,
+            crate::commands::system::show_dock_context_menu,
+            crate::commands::system::dismiss_dock_context_menu,
+            crate::commands::system::reload_dock_windows,
+            crate::commands::system::finish_dock_reload,
             crate::commands::system::resize_and_snap_dock,
             crate::commands::system::collapse_dock_window,
             crate::commands::system::snap_collapsed_dock,

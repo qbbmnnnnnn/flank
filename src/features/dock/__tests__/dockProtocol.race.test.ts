@@ -21,6 +21,9 @@ vi.mock("../../../services/i18n", () => ({
   t: (text: string, params?: Record<string, unknown>) => (params ? text.replace(/\{(\w+)\}/g, (_match, key: string) => String(params[key] ?? "")) : text),
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({ message: vi.fn().mockResolvedValue(undefined) }));
+
+import { message } from "@tauri-apps/plugin-dialog";
 import { showNotification } from "../../../services/notificationService";
 import { DOCK_BRIDGE, type Note } from "../bridge";
 import { bridge } from "./dockBridge";
@@ -58,6 +61,75 @@ async function mountBoth(ids = ["a", "b", "c", "d"]) {
 function pressEscape(rail: Awaited<ReturnType<typeof mountRail>>) {
   return rail.trigger("keydown", { key: "Escape" });
 }
+
+describe("Dock recovery menu", () => {
+  const requestReload = () => bridge.emitTo("dock", DOCK_BRIDGE.reloadRequested, null);
+
+  it("replaces the default right-click menu without closing the active note", async () => {
+    const { rail, panel } = await mountBoth(["a"]);
+    bridge.command("show_dock_context_menu", () => undefined);
+    await fireClick(rail, "a");
+    await advance(600);
+    const click = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    rail.get('.note-tab[data-id="a"]').element.dispatchEvent(click);
+    userClicksAway();
+    await advance(300);
+    expect(click.defaultPrevented).toBe(true);
+    expect(bridge.callsTo("show_dock_context_menu")).toHaveLength(1);
+    expect(bridge.callsTo("reload_dock_windows")).toHaveLength(0);
+    expect(panelView(panel).open).toBe(true);
+  });
+
+  it("waits for the latest draft to persist and only commits a duplicate request once", async () => {
+    const { rail, panel } = await mountBoth(["a"]);
+    bridge.commandDelay.create_note = 650;
+    const commit = vi.fn(() => {
+      expect(bridge.notes.map((entry) => entry.title)).toContain("Draft before reload");
+      expect((rail.element as HTMLElement).style.opacity).toBe("0");
+      expect(sessionStorage.getItem("flank:dock-reload")).toBe("1");
+      sessionStorage.removeItem("flank:dock-reload");
+    });
+    bridge.command("reload_dock_windows", commit);
+    await addButton(rail).trigger("click");
+    await advance(200);
+    await panel.find(".editor-title").setValue("Draft before reload");
+    void requestReload();
+    void requestReload();
+    await advance(200);
+    expect(bridge.callsTo("reload_dock_windows")).toHaveLength(0);
+    expect(bridge.window("dock-panel").visible).toBe(true);
+    await advance(850);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(bridge.callsTo("create_note")).toHaveLength(1);
+    expect(bridge.notes.map((entry) => entry.title)).toContain("Draft before reload");
+  });
+
+  it("keeps the editor and unlocks it when saving fails", async () => {
+    const { rail, panel } = await mountBoth(["a"]);
+    bridge.command("create_note", () => { throw new Error("write failed"); });
+    await addButton(rail).trigger("click");
+    await advance(300);
+    await panel.find(".editor-title").setValue("Keep this draft");
+    void requestReload();
+    await advance(500);
+    expect(bridge.callsTo("reload_dock_windows")).toHaveLength(0);
+    expect(message).toHaveBeenCalledOnce();
+    expect(panel.get<HTMLInputElement>(".editor-title").element.value).toBe("Keep this draft");
+    expect(panel.attributes("inert")).toBeUndefined();
+    expect(bridge.window("dock-panel").visible).toBe(true);
+  });
+
+  it("does not bypass a hidden pinned panel that failed to acknowledge", async () => {
+    const { panel } = await mountBoth(["a"]);
+    bridge.window("pinned-a").visible = false;
+    void requestReload();
+    await advance(5100);
+    expect(bridge.emitted(DOCK_BRIDGE.reloadPrepare).map((event) => event.target)).toContain("pinned-a");
+    expect(bridge.callsTo("reload_dock_windows")).toHaveLength(0);
+    expect(message).toHaveBeenCalledOnce();
+    expect(panel.attributes("inert")).toBeUndefined();
+  });
+});
 
 describe("Dock rail + panel: switching quickly", () => {
   it("ends on the last note with the panel showing it", async () => {
