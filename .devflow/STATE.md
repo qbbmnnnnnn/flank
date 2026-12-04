@@ -1,7 +1,7 @@
 # Active state
 - iteration: Feature-dock-pinned-notes
-- baseline: 97e123e
-- branch: master; `97e123e` records the multi-note desktop pinning and Windows placement fix already reflected in `docs/PROGRESS.md`.
+- baseline: 023f398
+- branch: master; `97e123e` records the Windows pinned-window fix and `023f398` records the startup and Dock menu changes already reflected in `docs/PROGRESS.md`.
 - track: user-confirmed vertical feature slice; session-only pinned state (no DB migration)
 - phase: pinned-window cross-thread subclassing & placement bug diagnosed and fixed; verified via 156/156 Vitest tests (16 files), 27/27 Rust unit tests (0 warnings, including cross-thread `SetWindowSubclass` guardrail), `npm run build` (`vue-tsc` + Vite), and live Windows CDP smoke against rebuilt isolated binary (0px position/size delta on pin #1, exact cascade on pin #2, 0px non-client offset, zero `WS_CAPTION`/`WS_EX_WINDOWEDGE` bits).
 - evidence: `docs/PROGRESS.md`, `docs/specs.md`, `.devflow/LOG.md`; follow-ups in `.devflow/BACKLOG.md`
@@ -14,4 +14,9 @@
 - [x] Dock menu entrance and focus polish: keeps the menu surface mounted, fades in once per open, starts with no selected item, and uses background highlights without an outline for hover and keyboard navigation. Verified with Windows `--reload-only`, 160 Vitest, 28 Rust tests, and build.
 - [x] Dock menu lists New Note before Reload Dock, uses 20px library-style icons, and opens a focused editor from either expanded or collapsed Dock. Windows menu/keyboard/reload smoke, 160 Vitest tests, 28 Rust tests, and build passed.
 - [x] Removed the Dock context menu shadow without changing the library menu. Windows `--reload-only` smoke confirmed no computed box shadow and passed on rerun; frontend build and 160 Vitest tests passed.
-- next: rebuild/restart the desktop app to pick up the Dock changes; resolve note encryption wording vs raw UTF-8 storage when ready.
+- [x] Unplanned website patch: refreshed standalone `website/index.html`, separated Windows development previews from the confirmed public v0.1.6 installers, and corrected local-storage copy. Edge checks passed at 1440/1280/768/390/375px, plus normal-motion pointer/rapid-switch checks with local library copies. Build and 160 Vitest tests passed; no desktop source changes.
+- [x] Website copy/motion follow-up: replaced feature paragraphs and repeated demos with one interactive first-fold scene and plain-language labels; retained download and storage disclosures. Edge passed at 1440/768/390/375px including reduced motion, unavailable CDN scripts, and rapid switching. 160 Vitest tests passed.
+- [x] Website demo follow-up: five actions (open, reorder, pin, collapse, simulated dual-screen drag), no explanatory caption, and project-home GitHub icon next to the top download CTA. Edge mouse/touch checks passed at 1440/768/375px (768px reduced motion); 160 Vitest tests passed.
+- [x] Website fidelity follow-up: matched desktop palette and preview controls, used the desktop Logo for the 40px launcher, pinned cards at their original geometry with 24px cascading, and separated 2D screen-edge snapping from click-to-expand. Edge passed at 1440/768/375px including mouse/touch, reduced motion and CDN fallback; 160 Vitest tests passed. No native app changes.
+- [x] Website rail visibility fix: the entrance animates horizontal position only; opacity is owned by the collapse CSS. Chromium verified settled opacity at 1440/375px, pin/open, quick collapse/expand, reduced motion and CDN fallback; 160 Vitest tests passed.
+- next: rebuild/restart the desktop app to pick up the Dock changes; resolve packaging encryption wording vs raw UTF-8 storage when ready.

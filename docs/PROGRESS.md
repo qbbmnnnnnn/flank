@@ -3,6 +3,7 @@
 接管基线：`0.1.6` · `master` · `b67ce98`。桌面端开发环境（VS 2026 x64 + Windows 11 SDK 10.0.22621.0）已打通运行。
 
 ## 快速体验
+- 产品展示页：打开 `website/index.html`，可试用打开、排序、钉住、收起和双屏拖动。采用桌面版纸色、圆形 Logo 与原位钉住／贴边交互；双屏为网页模拟。已修复右侧便签栏在入场后仍接近透明的问题。
 - Web：`npm run dev` → <http://localhost:1420/> → 查看资料库 → 打开「设置」。Web 示例便签不能验证桌面数据库。
 - 桌面：在具备 MSVC 与 Windows SDK 的 x64 开发环境运行 `npm run tauri:dev`；主窗口从系统托盘的 Flank 图标打开。
 

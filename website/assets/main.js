@@ -1,22 +1,4 @@
-/* =========================================================
-   Flank for Windows · 产品宣传页
-   ---------------------------------------------------------
-   1) 下载地址：启动时读取 GitHub 最新 Release，并按 Windows / macOS 选择安装包。
-   2) 便签栏的结构/尺寸/动效对齐 src/features/dock/DockView.vue：
-      gsap.quickTo 驱动 x / scaleX / scaleY（power3.out .34）；
-      指针距离决定 influence，当前项与邻居一起放大；
-      悬停 1 秒浮出归档 / 删除；控制按钮 back.out(1.9) 交错入场；
-      卡片从屏幕边缘旋转回弹进入（power3.out → back.out(1.7)）。
-      项目已移除拖拽换边，这里同样没有拖拽把手。
-   ========================================================= */
 
-/*
- * 从仓库配置读取版本号，再拼出 Release 直链。
- * 不使用 api.github.com，避免未登录 API 的共享 IP 限流导致下载退回 Release 页面。
- */
-const RELEASE_VERSION_URL = 'https://raw.githubusercontent.com/qbbmnnnnnn/flank/master/src-tauri/tauri.conf.json';
-const RELEASE_DOWNLOAD_BASE = 'https://github.com/qbbmnnnnnn/flank/releases/download';
-const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
 
 (() => {
   'use strict';
@@ -30,125 +12,6 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
   const esc = (v) =>
     String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  /* ---------------- 系统识别与下载地址 ---------------- */
-
-  const STORAGE_KEY = 'flank-platform';
-
-  /** 识别访客系统；识别不出时默认给 Windows（产品以 Windows 版为主）。 */
-  function detectPlatform() {
-    const ua = (navigator.userAgent || '').toLowerCase();
-    const hint = String(
-      (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || ''
-    ).toLowerCase();
-    if (/mac/.test(hint) || /macintosh|mac os x/.test(ua)) return 'mac';
-    if (/win/.test(hint) || /windows/.test(ua)) return 'windows';
-    return 'windows';
-  }
-
-  function readStoredPlatform() {
-    try {
-      const value = localStorage.getItem(STORAGE_KEY);
-      return value === 'mac' || value === 'windows' ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function storePlatform(value) {
-    try {
-      localStorage.setItem(STORAGE_KEY, value);
-    } catch {
-      /* 隐私模式下忽略 */
-    }
-  }
-
-  const downloadLinks = [...document.querySelectorAll('[data-download]')];
-  const osCopies = [...document.querySelectorAll('[data-os-windows], [data-os-mac]')];
-  const switchButtons = [...document.querySelectorAll('[data-platform-switch] button')];
-  const downloadUrls = { windows: '', mac: '' };
-  let platform = 'windows';
-  let releaseLoaded = false;
-
-  async function loadLatestRelease() {
-    try {
-      const response = await fetch(RELEASE_VERSION_URL, { cache: 'no-store' });
-      if (!response.ok) throw new Error(`GitHub Raw ${response.status}`);
-      const config = await response.json();
-      const version = String(config.version || '').trim();
-      if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
-        throw new Error('无效的 Release 版本号');
-      }
-
-      const releaseBase = `${RELEASE_DOWNLOAD_BASE}/v${version}`;
-      downloadUrls.windows = `${releaseBase}/Flank_${version}_x64-setup.exe`;
-      downloadUrls.mac = `${releaseBase}/Flank_${version}_aarch64.dmg`;
-    } catch (error) {
-      console.warn('无法解析 Flank 最新安装包直链，将打开 Release 页面。', error);
-    } finally {
-      releaseLoaded = true;
-      applyPlatform(platform);
-    }
-  }
-
-  function applyPlatform(next, { remember = false } = {}) {
-    platform = next === 'mac' ? 'mac' : 'windows';
-    if (remember) storePlatform(platform);
-    document.documentElement.dataset.platform = platform;
-
-    const url = downloadUrls[platform];
-    downloadLinks.forEach((link) => {
-      link.href = url || RELEASE_PAGE_URL;
-      link.removeAttribute('download');
-      if (url) {
-        link.removeAttribute('title');
-      } else {
-        link.title = releaseLoaded
-          ? `最新 Release 中没有找到 ${platform === 'mac' ? 'macOS' : 'Windows'} 安装包，点击查看 Release 页面`
-          : '正在获取最新安装包…';
-      }
-    });
-
-    osCopies.forEach((el) => {
-      const value = el.getAttribute(`data-os-${platform}`);
-      if (value) el.textContent = value;
-    });
-
-    switchButtons.forEach((button) => {
-      const active = button.dataset.platform === platform;
-      button.classList.toggle('is-active', active);
-      button.setAttribute('aria-pressed', String(active));
-    });
-    const switcher = document.querySelector('[data-platform-switch]');
-    const x = platform === 'mac' ? '88px' : '0px';
-    if (switcher) {
-      if (gsap && remember && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        gsap.to(switcher, { '--platform-x': x, duration: .32, ease: 'power3.out', overwrite: true });
-      } else {
-        switcher.style.setProperty('--platform-x', x);
-      }
-    }
-  }
-
-  applyPlatform(readStoredPlatform() || detectPlatform());
-  const releasePromise = loadLatestRelease();
-
-  downloadLinks.forEach((link) => {
-    link.addEventListener('click', async (event) => {
-      if (downloadUrls[platform] || releaseLoaded) return;
-      event.preventDefault();
-      await releasePromise;
-      window.location.assign(downloadUrls[platform] || RELEASE_PAGE_URL);
-    });
-  });
-
-  switchButtons.forEach((button) => {
-    button.addEventListener('click', () => {
-      if (button.dataset.platform === platform) return;
-      applyPlatform(button.dataset.platform, { remember: true });
-      // Keep copy fully opaque: the sliding selection and button scale provide feedback.
-    });
-  });
-
   /* ---------------- 顶栏 ---------------- */
 
   const header = document.getElementById('siteHeader');
@@ -156,106 +19,22 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
   onScroll();
   window.addEventListener('scroll', onScroll, { passive: true });
 
-  /* ---------------- 滚动显现（克制：短距离 + power3.out） ---------------- */
-
-  const reveals = [...document.querySelectorAll('[data-reveal]')];
-  if (gsap && !reduceMotion && 'IntersectionObserver' in window) {
-    gsap.set(reveals, { opacity: 0, y: 14 });
-    const io = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (!entry.isIntersecting) return;
-          gsap.to(entry.target, { opacity: 1, y: 0, duration: 0.6, ease: 'power3.out', clearProps: 'opacity,transform' });
-          io.unobserve(entry.target);
-        });
-      },
-      { rootMargin: '0px 0px -6% 0px', threshold: 0.08 }
-    );
-    reveals.forEach((el) => io.observe(el));
-    // Reveal only when visible; never pre-play below-the-fold content.
-  }
-
-  /* The download surface stays anchored; its contents gently arrive once. */
-  const downloadPanel = document.querySelector('[data-download-reveal]');
-  if (downloadPanel && gsap && !reduceMotion && 'IntersectionObserver' in window) {
-    const children = [...downloadPanel.querySelectorAll('.download-copy, .download-actions')];
-    gsap.set(children, { opacity: 0 });
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      gsap.to(children, { opacity: 1, duration: .45, stagger: .08, ease: 'power2.out', clearProps: 'opacity' });
-      observer.disconnect();
-    }, { threshold: .15 });
-    observer.observe(downloadPanel);
-  }
-
-  /* ---------------- Hero 入场 ---------------- */
-
-  if (gsap && !reduceMotion) {
-    gsap
-      .timeline({ defaults: { ease: 'power3.out', duration: 0.7 } })
-      .from('.eyebrow', { opacity: 0, y: 10 })
-      .from('.hero h1 .line', { opacity: 0, y: 18, stagger: 0.09 }, '-=0.45')
-      .from('.lede', { opacity: 0, y: 12 }, '-=0.5')
-      .from('.hero-actions', { opacity: 0, y: 10, clearProps: 'opacity,transform' }, '-=0.5')
-      .from('.hero-meta', { opacity: 0 }, '-=0.45')
-      .from('.showcase', { opacity: 0, y: 26, duration: 0.9 }, '-=0.4');
-  }
-
-  /* Interactive surfaces: transforms have a single owner. */
-  if (gsap) {
-    const media = gsap.matchMedia();
-    media.add('(prefers-reduced-motion: no-preference) and (hover: hover) and (pointer: fine)', () => {
-      const cleanups = [];
-      document.querySelectorAll('.card, .privacy-note').forEach((card) => {
-        const lift = gsap.quickTo(card, 'y', { duration: 0.32, ease: 'power3.out' });
-        const enter = () => lift(-4);
-        const leave = () => lift(0);
-        card.addEventListener('pointerenter', enter);
-        card.addEventListener('pointerleave', leave);
-        cleanups.push(() => { card.removeEventListener('pointerenter', enter); card.removeEventListener('pointerleave', leave); });
-      });
-      return () => cleanups.forEach((cleanup) => cleanup());
-    });
-  }
-
-  const privacyCards = [...document.querySelectorAll('[data-privacy]')];
-  const privacyDetails = {
-    body: '正文经 AES-GCM 加密，写入你电脑上的 SQLite 数据库。',
-    meta: '标题、颜色与时间等元数据明文存储。加密范围明确，不夸大保护。',
-    network: '没有账号或笔记服务器。应用更新检查需要联网，也可以关闭。'
-  };
-  privacyCards.forEach((card) => card.addEventListener('click', () => {
-    if (card.getAttribute('aria-pressed') === 'true') return;
-    const before = privacyCards.map((item) => item.getBoundingClientRect().top);
-    privacyCards.forEach((item) => item.setAttribute('aria-pressed', String(item === card)));
-    const detail = document.querySelector('[data-privacy-detail]');
-    detail.textContent = privacyDetails[card.dataset.privacy];
-    if (gsap && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      // Independent translate keeps FLIP separate from hover's transform.
-      privacyCards.forEach((item, i) => {
-        const delta = before[i] - item.getBoundingClientRect().top;
-        item.getAnimations().forEach((animation) => animation.cancel());
-        item.animate([{ translate: `0 ${delta}px` }, { translate: '0 0' }], { duration: 320, easing: 'cubic-bezier(.22,1,.36,1)' });
-      });
-      // The cards shift into place; do not reset content opacity on every click.
-    }
-  }));
-
-  /* ---------------- 数据 ---------------- */
-
+  const SWATCHES = ['hsl(48 100% 74%)', 'hsl(12 100% 83%)', 'hsl(339 75% 84%)', 'hsl(262 100% 88%)', 'hsl(210 100% 84%)', 'hsl(160 54% 78%)'];
   const NOTES = [
-    { title: '今日灵感', color: '#ffe57a', body: '让工具像家具一样安静，像朋友一样及时。\n\n- 调整首页留白\n- 试试侧边吸附\n- 周五前完成原型' },
-    { title: '产品待办', color: '#ffb8a7', body: '## 高优先级\n\n- [x] 纵向 Dock 动效\n- [ ] 便签快速唤起\n- [ ] 本地自动保存' },
-    { title: '阅读清单', color: '#a9e5d1', body: '这个月想读：\n\n- 设计中的设计\n- 毫无意义的工作\n- 制造消费者' },
-    { title: '会议速记', color: '#aed6ff', body: '> 减少永久可见的控件，用上下文和动效提示下一步。\n\nDesign Sync · 14:30' }
+    { title: '今日灵感', color: SWATCHES[1], body: '做一个能在下雨时用的散步地图。\n\n- 标出有屋檐的小路\n- 加上能坐一会儿的店' },
+    { title: '今天要做', color: SWATCHES[0], body: '- [x] 整理会议记录\n- [ ] 写完方案\n- [ ] 发给同事' },
+    { title: '阅读清单', color: SWATCHES[5], body: '周末想读的书\n\n- 设计中的设计\n- 看不见的城市' }
   ];
-  const SWATCHES = ['#ffe57a', '#ffb8a7', '#f5b8cd', '#d8c1ff', '#aed6ff', '#a9e5d1'];
   const ICON = {
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    collapse: '<svg viewBox="0 0 24 24"><path d="m14 10 7-7m-7 1v6h6M10 14l-7 7m7-1v-6H4"/></svg>',
+    edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
+    done: '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>',
     gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21h-4v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3v-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3h4v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.17.38.38.73.6 1 .28.34.67.54 1.1.6H21v4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>',
     archive: '<svg viewBox="0 0 24 24"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>',
     close: '<svg viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg>',
+    pin: '<svg viewBox="0 0 24 24"><path d="M16 9V3H8v6l-3 5h14l-3-5ZM12 14v7"/></svg>',
     task: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m7.5 12 3 3 6-7"/></svg>',
     list: '<svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>'
   };
@@ -305,53 +84,72 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
     rail.className = 'dock-rail';
     rail.setAttribute('aria-label', '便签栏');
     rail.innerHTML = `
+      <div class="rail-controls rail-controls-top"><button class="adaptive-control" data-control="collapse" type="button" aria-label="收起便签栏">${ICON.collapse}</button></div>
       <div class="note-list-shell"><div class="note-list"></div></div>
-      <div class="rail-controls">
+      <div class="rail-controls rail-controls-bottom">
         <span class="separator" role="separator"></span>
         <button class="adaptive-control" data-control="add" type="button" aria-label="新建便签" title="新建便签">${ICON.plus}</button>
-        <button class="adaptive-control" data-control="settings" type="button" aria-label="把便签栏换到屏幕另一侧" title="换到另一侧">${ICON.gear}</button>
+
       </div>`;
+
+    const launcher = document.createElement('button');
+    launcher.type = 'button';
+    launcher.className = 'dock-launcher';
+    launcher.setAttribute('aria-label', '展开便签栏');
+    launcher.innerHTML = '<img src="assets/noty-logo.png" alt="" width="40" height="40" draggable="false">';
+    launcher.hidden = true;
 
     const panel = document.createElement('article');
     panel.className = 'note-panel';
     panel.setAttribute('aria-hidden', 'true');
     panel.innerHTML = `
       <div class="panel-toolbar">
-        <h3 class="panel-title"></h3><span>Markdown</span>
-        <button class="panel-close" type="button" aria-label="关闭便签">${ICON.close}</button>
+        <h3 class="panel-title"></h3>
+        <button class="panel-close panel-pin" type="button" aria-label="钉住便签" title="钉住便签">${ICON.pin}</button>
+        <button class="panel-close panel-edit" type="button" aria-label="编辑便签" title="编辑便签">${ICON.edit}</button>
       </div>
-      <div class="panel-preview"><div class="panel-body"></div></div>`;
+      <div class="panel-preview"><div class="panel-body"></div></div>
+      <div class="panel-editor" hidden>
+        <input class="panel-editor-title" aria-label="便签标题" placeholder="标题" maxlength="28">
+        <textarea class="panel-editor-body" aria-label="便签内容" placeholder="写点什么…"></textarea>
+      </div>`;
+    panel.inert = true;
+
+    const pinnedLayer = document.createElement('div');
+    pinnedLayer.className = 'pinned-layer';
+    pinnedLayer.setAttribute('role', 'group');
+    pinnedLayer.setAttribute('aria-label', '已钉住的便签（网页演示）');
+    const pinned = new Map();
 
     const backdrop = document.createElement('div');
     backdrop.className = 'create-backdrop';
     backdrop.innerHTML = `
       <section class="create-dialog" role="dialog" aria-modal="true" aria-label="新建便签">
         <header class="create-bar">
-          <div class="create-label"><b>新便签</b><span class="autosave-status" data-state="idle">自动保存</span></div>
+          <div class="create-label"><b>新便签</b><span class="autosave-status" data-state="idle">刷新后不保留</span></div>
           <div class="color-palette"></div>
           <button class="panel-close" type="button" aria-label="关闭">${ICON.close}</button>
         </header>
         <input class="create-title" maxlength="28" placeholder="标题" aria-label="便签标题" />
-        <textarea class="create-body" placeholder="写点什么… 支持 Markdown" aria-label="便签内容"></textarea>
+        <textarea class="create-body" placeholder="写点什么…" aria-label="便签内容"></textarea>
         <footer class="markdown-bar">
           <div class="format-tools">
             <button class="format-btn" type="button" data-format="task" title="勾选事项">${ICON.task}</button>
             <button class="format-btn" type="button" data-format="heading" title="标题">H</button>
             <button class="format-btn" type="button" data-format="list" title="列表">${ICON.list}</button>
           </div>
-          <span class="markdown-hint">停止输入后自动保存</span>
         </footer>
       </section>`;
 
     const toast = document.createElement('div');
     toast.className = 'toast';
     toast.setAttribute('role', 'status');
-    scene.append(rail, panel, backdrop, toast);
+    scene.append(rail, launcher, pinnedLayer, panel, backdrop, toast);
 
     const noteList = rail.querySelector('.note-list');
-    const railControls = rail.querySelector('.rail-controls');
+    const railControls = [...rail.querySelectorAll('.rail-controls')];
     const addButton = rail.querySelector('[data-control="add"]');
-    const settingsButton = rail.querySelector('[data-control="settings"]');
+
     const palette = backdrop.querySelector('.color-palette');
     const titleInput = backdrop.querySelector('.create-title');
     const bodyInput = backdrop.querySelector('.create-body');
@@ -382,7 +180,7 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
     let panelTl = null;
     let controlsHideTimer = null;
     let autoTimer = null;
-    let autoIndex = 0;
+    let introPlayed = false;
     let userEngaged = false;
     let toastTimer = null;
     let autosaveTimer = null;
@@ -461,14 +259,14 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
         openNote(note);
       });
       item.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (event.target !== item || (event.key !== 'Enter' && event.key !== ' ')) return;
         event.preventDefault();
         openNote(note);
       });
       item.querySelectorAll('.quick-actions button').forEach((button) => {
         button.addEventListener('click', (event) => {
           event.stopPropagation();
-          showToast(button.dataset.action === 'archive' ? `“${note.title}”已归档` : `“${note.title}”已移到废纸篓`);
+          showToast(button.dataset.action === 'archive' ? '网页仅预览归档入口' : '网页仅预览删除入口');
         });
       });
       setupQuickSetters();
@@ -493,6 +291,7 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
         const scale = 1 + influence * 0.14;
         let x = mapRange(0, 1, 0, 24 * k * direction, influence);
         if (item._note === activeNote) x += 20 * k * direction;
+        if (pinned.has(item._note)) x += 24 * k * direction;
         if (item === hovered) {
           x = mapRange(0, 1, 0, 4 * k * direction, influence);
           x += (actionNote === item._note ? 42 : 20) * k * direction;
@@ -527,9 +326,10 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
         item.classList.remove('nearest', 'actions');
         const setter = quickSetters.get(item);
         if (!setter) return;
-        setter.scaleX(1);
-        setter.scaleY(1);
-        setter.x(item._note === activeNote ? 20 * peek() * inward() : 0);
+        const fixed = pinned.has(item._note);
+        setter.scaleX(fixed ? 1.08 : 1);
+        setter.scaleY(fixed ? 1.08 : 1);
+        setter.x((fixed ? 24 : item._note === activeNote ? 20 : 0) * peek() * inward());
       });
     }
 
@@ -561,16 +361,16 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
       const item = tabOf(note);
       if (item) {
         item.classList.remove('actions');
-        quickSetters.get(item)?.x(note === activeNote ? 20 * peek() * inward() : 0);
+        quickSetters.get(item)?.x((pinned.has(note) ? 24 : note === activeNote ? 20 : 0) * peek() * inward());
       }
     }
 
     /* --- 控制按钮入场（对齐 buildControlsTimeline） --- */
 
     function buildControlsTimeline() {
-      const actions = [...railControls.querySelectorAll('button')];
+      const actions = [...rail.querySelectorAll('.rail-controls button')];
       controlsTl?.kill();
-      gsap.killTweensOf([railControls, ...actions]);
+      gsap.killTweensOf([...railControls, ...actions]);
       const duration = reduceMotion ? 0 : 0.42;
       controlsTl = gsap
         .timeline({ paused: true, defaults: { overwrite: 'auto' } })
@@ -607,6 +407,13 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
       if (!gsap) {
         panel.style.opacity = '1';
         panel.style.visibility = 'visible';
+        panel.getAnimations().forEach((animation) => animation.cancel());
+        if (!reduceMotion) {
+          panel.animate([
+            { opacity: 0, transform: `translateX(${-inward() * 90}px) rotate(${-inward() * 5}deg)` },
+            { opacity: 1, transform: 'none' }
+          ], { duration: 520, easing: 'cubic-bezier(.22,1,.36,1)' });
+        }
         return;
       }
       panelTl?.kill();
@@ -629,73 +436,210 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
         .to(panel, { x: 0, rotation: 0, duration: 0.3, ease: 'back.out(1.7)' });
     }
 
-    function playPanelExit(onDone) {
-      if (!gsap || reduceMotion) {
+    function playPanelExit(immediate) {
+      panelTl?.kill();
+      gsap?.killTweensOf(panel);
+      if (!gsap || reduceMotion || immediate) {
+        panel.getAnimations().forEach((animation) => animation.cancel());
         panel.style.opacity = '0';
         panel.style.visibility = 'hidden';
-        onDone?.();
         return;
       }
-      panelTl?.kill();
-      gsap.killTweensOf(panel);
       gsap.to(panel, {
         autoAlpha: 0,
         x: 42 * -inward(),
         rotation: 2.5 * -inward(),
         duration: 0.2,
-        ease: 'power2.in',
-        onComplete: onDone
+        ease: 'power2.in'
       });
     }
 
-    function openNote(note) {
-      markEngaged();
+    function updatePanelState() {
+      scene.classList.toggle('has-open-note', panelOpen || pinned.size > 0);
+    }
+
+    function fillPanel(card, note) {
+      card.querySelector('.panel-title').textContent = note.title;
+      card.querySelector('.panel-body').innerHTML = renderMarkdown(note.body);
+      card.style.setProperty('--panel-paper', note.color);
+    }
+
+    function setEditing(card, note, editing, focus = false) {
+      const editor = card.querySelector('.panel-editor');
+      const preview = card.querySelector('.panel-preview');
+      const edit = card.querySelector('.panel-edit');
+      const title = editor.querySelector('input');
+      const body = editor.querySelector('textarea');
+      if (editing) {
+        title.value = note.title;
+        body.value = note.body;
+      } else if (!editor.hidden) {
+        note.title = title.value.trim() || note.title;
+        note.body = body.value;
+        const tab = tabOf(note);
+        tab?.setAttribute('aria-label', `打开${note.title}`);
+        if (tab) tab.querySelector('.title').textContent = displayTitle(note.title);
+        fillPanel(card, note);
+      }
+      card.classList.toggle('is-editing', editing);
+      editor.hidden = !editing;
+      preview.hidden = editing;
+      edit.innerHTML = editing ? ICON.done : ICON.edit;
+      edit.setAttribute('aria-label', editing ? '完成编辑' : '编辑便签');
+      edit.title = edit.getAttribute('aria-label');
+      if (focus && editing) title.focus({ preventScroll: true });
+    }
+
+    function openNote(note, { automatic = false } = {}) {
+      if (createOpen) return;
+      if (!automatic) markEngaged();
+      if (panelOpen && activeNote === note) {
+        setEditing(panel, note, !panel.classList.contains('is-editing'), true);
+        return;
+      }
+      const pinnedCard = pinned.get(note);
+      if (pinnedCard) {
+        closePanel();
+        if (pinnedLayer.lastElementChild === pinnedCard && pinnedCard.contains(document.activeElement)) {
+          setEditing(pinnedCard, note, !pinnedCard.classList.contains('is-editing'), true);
+        } else {
+          pinnedLayer.append(pinnedCard);
+          pinnedCard.querySelector('.panel-pin').focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (activeNote) setEditing(panel, activeNote, false);
       activeNote = note;
       items.forEach((item) => {
         const isActive = item._note === note;
         item.classList.toggle('active', isActive);
         quickSetters.get(item)?.x(isActive ? 20 * peek() * inward() : 0);
       });
-      panel.querySelector('.panel-title').textContent = note.title;
-      panel.querySelector('.panel-body').innerHTML = renderMarkdown(note.body);
-      panel.style.setProperty('--panel-paper', note.color);
+      fillPanel(panel, note);
+      panel.inert = false;
       panel.setAttribute('aria-hidden', 'false');
       panelOpen = true;
-      scene.classList.add('has-open-note');
+      updatePanelState();
       playPanelEntrance();
     }
 
-    function closePanel() {
+    function closePanel(immediate = false) {
       if (!panelOpen) return;
       panelOpen = false;
-      scene.classList.remove('has-open-note');
+      if (panel.contains(document.activeElement)) tabOf(activeNote)?.focus({ preventScroll: true });
+      setEditing(panel, activeNote, false);
+      panel.inert = true;
       panel.setAttribute('aria-hidden', 'true');
       activeNote = null;
-      items.forEach((item) => {
-        item.classList.remove('active');
-        quickSetters.get(item)?.x(0);
-      });
-      playPanelExit();
+      items.forEach((item) => item.classList.remove('active'));
+      resetRail();
+      updatePanelState();
+      playPanelExit(immediate);
     }
 
-    panel.querySelector('.panel-close').addEventListener('click', closePanel);
-    panel.querySelector('.panel-body').addEventListener('click', (event) => {
-      const checkbox = event.target.closest('[data-task-line]');
-      if (!checkbox || !activeNote) return;
+    function toggleTask(checkbox, note) {
+      if (!checkbox || !note) return;
       const index = Number(checkbox.dataset.taskLine);
-      const lines = (activeNote.body || '').split('\n');
-      if (/^\s*☐/.test(lines[index])) lines[index] = lines[index].replace('☐', '☑');
-      else if (/^\s*☑/.test(lines[index])) lines[index] = lines[index].replace('☑', '☐');
-      else if (/^\s*-\s*\[\s\]/.test(lines[index])) lines[index] = lines[index].replace(/\[\s\]/, '[x]');
-      else lines[index] = lines[index].replace(/\[[xX]\]/, '[ ]');
-      activeNote.body = lines.join('\n');
-      panel.querySelector('.panel-body').innerHTML = renderMarkdown(activeNote.body);
+      const lines = note.body.split('\n');
+      const checked = checkbox.classList.toggle('is-checked');
+      lines[index] = lines[index].replace(/^(\s*)(☐|☑|(-\s*)\[[ xX]\])/, (_, space, marker, dash) =>
+        space + (dash ? `${dash}[${checked ? 'x' : ' '}]` : checked ? '☑' : '☐'));
+      note.body = lines.join('\n');
+      checkbox.closest('.preview-task').classList.toggle('is-done', checked);
+      checkbox.setAttribute('aria-label', checked ? '标记为未完成' : '标记为完成');
+    }
+
+    function unpinNote(note) {
+      const card = pinned.get(note);
+      if (!card) return;
+      if (card.contains(document.activeElement)) tabOf(note)?.focus({ preventScroll: true });
+      setEditing(card, note, false);
+      pinned.delete(note);
+      tabOf(note)?.classList.remove('is-pinned');
+      resetRail();
+      updatePanelState();
+      card.inert = true;
+      if (reduceMotion) card.remove();
+      else card.animate([{ opacity: 1 }, { opacity: 0, transform: `translateX(${-inward() * 42}px) rotate(${-inward() * 2.5}deg)` }],
+        { duration: 220, easing: 'ease-in', fill: 'forwards' }).onfinish = () => card.remove();
+    }
+
+    function placeCard(card, x, y) {
+      card.style.left = `${clamp(0, Math.max(0, scene.clientWidth - card.offsetWidth), x)}px`;
+      card.style.top = `${clamp(0, Math.max(0, scene.clientHeight - card.offsetHeight), y)}px`;
+    }
+
+    function bindPinnedDrag(card) {
+      const handle = card.querySelector('.panel-toolbar');
+      let start;
+      handle.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0 || event.target.closest('button')) return;
+        pinnedLayer.append(card);
+        start = { id: event.pointerId, x: event.clientX - card.offsetLeft, y: event.clientY - card.offsetTop };
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener('pointermove', (event) => {
+        if (start?.id === event.pointerId) placeCard(card, event.clientX - start.x, event.clientY - start.y);
+      });
+      handle.addEventListener('lostpointercapture', () => { start = null; });
+    }
+
+    function pinNote(note, focus = false) {
+      if (!note || pinned.has(note)) return;
+      const wasOpen = activeNote === note && panelOpen;
+      const editing = wasOpen && panel.classList.contains('is-editing');
+      const x = panel.offsetLeft;
+      const y = panel.offsetTop - panel.offsetHeight / 2;
+      const width = panel.offsetWidth;
+      const height = panel.offsetHeight;
+      if (editing) setEditing(panel, note, false);
+      const card = panel.cloneNode(true);
+      card.className = 'note-panel pinned-note';
+      card.removeAttribute('style');
+      card.style.width = `min(${width}px, var(--paper-width))`;
+      card.style.height = `min(${height}px, 90%)`;
+      card.removeAttribute('aria-hidden');
+      card.inert = false;
+      fillPanel(card, note);
+      const pin = card.querySelector('.panel-pin');
+      pin.setAttribute('aria-label', `取消钉住：${note.title}`);
+      pin.title = '取消钉住';
+      pin.setAttribute('aria-pressed', 'true');
+      pin.addEventListener('click', () => unpinNote(note));
+      card.querySelector('.panel-edit').addEventListener('click', () => setEditing(card, note, !card.classList.contains('is-editing'), true));
+      card.querySelector('.panel-body').addEventListener('click', (event) => toggleTask(event.target.closest('[data-task-line]'), note));
+      pinnedLayer.append(card);
+      placeCard(card, x, y);
+      for (let step = 0; step < 12; step++) {
+        const left = card.offsetLeft;
+        const top = card.offsetTop;
+        if (![...pinned.values()].some((other) => Math.abs(other.offsetLeft - left) < 16 && Math.abs(other.offsetTop - top) < 16)) break;
+        placeCard(card, left + 24 * inward(), top + 24);
+        if (card.offsetLeft === left && card.offsetTop === top) break;
+      }
+      pinned.set(note, card);
+      tabOf(note)?.classList.add('is-pinned');
+      if (wasOpen) closePanel(true);
+      resetRail();
+      setEditing(card, note, editing);
+      bindPinnedDrag(card);
+      updatePanelState();
+      if (focus) pin.focus({ preventScroll: true });
+    }
+
+    panel.querySelector('.panel-edit').addEventListener('click', () => {
+      if (activeNote) setEditing(panel, activeNote, !panel.classList.contains('is-editing'), true);
+    });
+    panel.querySelector('.panel-pin').addEventListener('click', () => pinNote(activeNote, true));
+    panel.querySelector('.panel-body').addEventListener('click', (event) => toggleTask(event.target.closest('[data-task-line]'), activeNote));
+    scene.addEventListener('pointerdown', (event) => {
+      if (!event.target.closest('.note-panel, .dock-rail, .create-backdrop')) closePanel();
     });
 
     /* --- 新建便签 --- */
 
     function setAutosave(state) {
-      const labels = { idle: '自动保存', typing: '自动保存中…', saving: '自动保存中…', saved: '已自动保存' };
+      const labels = { idle: '刷新后不保留', saving: '记录中…', saved: '已记下' };
       autosave.dataset.state = state;
       autosave.textContent = labels[state];
     }
@@ -783,29 +727,147 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
 
     addButton.addEventListener('click', openCreate);
 
-    // 项目里换边是偏好设置项（已无拖拽），这里让设置按钮演示一次平滑换边。
-    settingsButton.addEventListener('click', () => {
-      stopAuto();
+    let collapsed = false;
+    let dualScreen = false;
+    let screen = 1;
+    let edge = 'right';
+    let screenY;
+    let drag;
+    let skipLauncherClick = false;
+    const monitors = [...scene.querySelectorAll('.screen-guide span')];
+    const collapseControl = rail.querySelector('[data-control="collapse"]');
+    collapseControl.addEventListener('click', () => {
       markEngaged();
-      const before = rail.getBoundingClientRect();
-      side = side === 'right' ? 'left' : 'right';
-      scene.classList.toggle('dock-left', side === 'left');
-      const after = rail.getBoundingClientRect();
-      if (gsap && !reduceMotion) {
-        gsap.fromTo(rail, { x: before.left - after.left }, { x: 0, duration: 0.52, ease: 'power3.out' });
-      }
-      controlsTl = null;
-      buildControlsTimelineSafe();
-      resetRail();
-      closePanel();
-      showToast(side === 'left' ? '便签栏已吸附到左侧' : '便签栏已吸附到右侧');
+      setCollapsed(true);
     });
 
-    function buildControlsTimelineSafe() {
-      if (!gsap) return;
-      buildControlsTimeline();
-      if (controlsVisible) controlsTl.play();
+    function applyScreen() {
+      const bounds = scene.getBoundingClientRect();
+      const rect = monitors[screen].getBoundingClientRect();
+      const left = rect.left - bounds.left - scene.clientLeft;
+      const right = rect.right - bounds.left - scene.clientLeft;
+      const top = rect.top - bounds.top - scene.clientTop;
+      const bottom = rect.bottom - bounds.top - scene.clientTop;
+      scene.style.setProperty('--monitor-left', `${left}px`);
+      scene.style.setProperty('--monitor-right', `${scene.clientWidth - right}px`);
+      scene.style.setProperty('--monitor-center', `${(top + bottom) / 2}px`);
+      scene.style.setProperty('--launcher-x', `${edge === 'left' ? left : right - launcher.offsetWidth}px`);
+      scene.style.setProperty('--launcher-y', `${clamp(top, bottom - launcher.offsetHeight, screenY ?? (top + bottom - launcher.offsetHeight) / 2)}px`);
+      scene.dataset.screen = String(screen);
+      side = edge;
+      scene.classList.toggle('dock-left', side === 'left');
+      resetRail();
     }
+
+    new ResizeObserver(() => {
+      if (dualScreen && !drag) applyScreen();
+      pinned.forEach((card) => placeCard(card, card.offsetLeft, card.offsetTop));
+    }).observe(scene);
+
+    function setCollapsed(next) {
+      if (collapsed === next) return;
+      if (next && !dualScreen) {
+        launcher.style.top = `${collapseControl.offsetTop + rail.offsetTop - rail.offsetHeight / 2 + collapseControl.offsetHeight / 2}px`;
+      }
+      collapsed = next;
+      if (next) closePanel();
+      if (next && (rail.contains(document.activeElement) || pinnedLayer.contains(document.activeElement))) {
+        launcher.hidden = false;
+        launcher.focus({ preventScroll: true });
+      }
+      rail.inert = next;
+      pinnedLayer.inert = next;
+      scene.classList.toggle('is-collapsed', next);
+      launcher.getAnimations().forEach((animation) => animation.cancel());
+      launcher.inert = !next;
+      launcher.hidden = !next && reduceMotion;
+      options.onCollapse?.(next);
+      if (reduceMotion) return;
+      if (next) {
+        launcher.animate([{ opacity: 0, scale: '.72' }, { opacity: 1, scale: '1' }], {
+          delay: dualScreen ? 0 : 200, duration: 320, easing: 'cubic-bezier(.22,1.5,.36,1)', fill: 'backwards'
+        });
+      } else {
+        launcher.animate([{ opacity: 1, scale: '1' }, { opacity: 0, scale: '.78' }],
+          { duration: 160, easing: 'ease-in', fill: 'forwards' }).onfinish = () => { launcher.hidden = true; };
+      }
+    }
+
+    function snapLauncher(from) {
+      const area = (rect) => Math.max(0, Math.min(from.right, rect.right) - Math.max(from.left, rect.left)) *
+        Math.max(0, Math.min(from.bottom, rect.bottom) - Math.max(from.top, rect.top));
+      const cx = (from.left + from.right) / 2;
+      const cy = (from.top + from.bottom) / 2;
+      const distance = (rect) => Math.hypot(cx - clamp(rect.left, rect.right, cx), cy - clamp(rect.top, rect.bottom, cy));
+      const rects = monitors.map((monitor) => monitor.getBoundingClientRect());
+      const scores = rects.map((rect) => area(rect) || -distance(rect));
+      if (scores[0] !== scores[1]) screen = scores[0] > scores[1] ? 0 : 1;
+      edge = cx <= (rects[screen].left + rects[screen].right) / 2 ? 'left' : 'right';
+      screenY = from.top - scene.getBoundingClientRect().top - scene.clientTop;
+      launcher.style.removeProperty('--drag-x');
+      launcher.style.removeProperty('--drag-y');
+      applyScreen();
+      if (!reduceMotion) {
+        const to = launcher.getBoundingClientRect();
+        launcher.animate([{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)` }, { transform: 'none' }], {
+          duration: 250, easing: 'cubic-bezier(.22,1,.36,1)'
+        });
+      }
+    }
+
+    function leaveDualScreen() {
+      if (!dualScreen) return;
+      dualScreen = false;
+      drag = null;
+      launcher.getAnimations().forEach((animation) => animation.cancel());
+      launcher.style.removeProperty('--drag-x');
+      launcher.style.removeProperty('--drag-y');
+      launcher.classList.remove('is-dragging');
+      scene.classList.remove('is-dual-screen');
+      launcher.setAttribute('aria-label', '展开便签栏');
+      delete scene.dataset.screen;
+    }
+
+    launcher.addEventListener('pointerdown', (event) => {
+      skipLauncherClick = false;
+      if (!dualScreen || event.button !== 0 || !event.isPrimary) return;
+      const { left, top } = launcher.getBoundingClientRect();
+      launcher.getAnimations().forEach((animation) => animation.cancel());
+      const bounds = scene.getBoundingClientRect();
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+        left: left - bounds.left - scene.clientLeft, top: top - bounds.top - scene.clientTop, moved: false };
+      launcher.setPointerCapture(event.pointerId);
+    });
+    launcher.addEventListener('pointermove', (event) => {
+      if (drag?.id !== event.pointerId) return;
+      const dx = event.clientX - drag.x;
+      const dy = event.clientY - drag.y;
+      if (!drag.moved && Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
+      drag.moved = true;
+      launcher.classList.add('is-dragging');
+      launcher.style.setProperty('--drag-x', `${clamp(0, scene.clientWidth - launcher.offsetWidth, drag.left + dx)}px`);
+      launcher.style.setProperty('--drag-y', `${clamp(0, scene.clientHeight - launcher.offsetHeight, drag.top + dy)}px`);
+    });
+    function finishDrag(event) {
+      if (drag?.id !== event.pointerId) return;
+      const moved = drag.moved;
+      drag = null;
+      launcher.classList.remove('is-dragging');
+      skipLauncherClick = moved;
+      if (moved && event.type === 'pointerup') snapLauncher(launcher.getBoundingClientRect());
+      else if (moved) {
+        launcher.style.removeProperty('--drag-x');
+        launcher.style.removeProperty('--drag-y');
+      }
+    }
+    launcher.addEventListener('pointerup', finishDrag);
+    launcher.addEventListener('pointercancel', finishDrag);
+    launcher.addEventListener('lostpointercapture', finishDrag);
+    launcher.addEventListener('click', (event) => {
+      if (skipLauncherClick && event.detail) return;
+      setCollapsed(false);
+      items[0]?.focus({ preventScroll: true });
+    });
 
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
@@ -843,28 +905,35 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
       showControls();
     }
 
+    function exampleNote(index) {
+      return items.find((item) => item._note.example === index)?._note;
+    }
+
     function startAuto() {
-      if (reduceMotion || userEngaged || autoTimer) return;
-      // A single hint, after entrance; no endless movement or competing tweens.
+      if (introPlayed || userEngaged || autoTimer || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
       autoTimer = window.setTimeout(() => {
         autoTimer = null;
-        if (!userEngaged && !panelOpen) magnify(autoIndex);
-      }, 1800);
+        if (userEngaged || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const note = exampleNote(1);
+        if (!note) return;
+        introPlayed = true;
+        magnify(items.indexOf(tabOf(note)));
+        openNote(note, { automatic: true });
+      }, 1100);
     }
 
     function stopAuto() {
-      if (!autoTimer) return;
-      window.clearInterval(autoTimer);
+      window.clearTimeout(autoTimer);
       autoTimer = null;
     }
 
     function markEngaged() {
-      if (userEngaged) return;
       userEngaged = true;
       stopAuto();
-      const hint = scene.querySelector('[data-scene-hint]');
-      if (hint) hint.classList.add('is-hidden');
     }
+
+    scene.addEventListener('pointerdown', markEngaged);
+    scene.addEventListener('focusin', markEngaged);
 
     scene.addEventListener('pointerleave', () => {
       if (!userEngaged) return;
@@ -949,15 +1018,17 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
       setupQuickSetters();
       moved.classList.add('note-sort-chosen');
 
-      if (gsap && !reduceMotion) {
+      if (!reduceMotion) {
         items.forEach((tab) => {
+          tab.getAnimations().filter((animation) => animation.id === 'note-reorder').forEach((animation) => animation.cancel());
           const delta = (before.get(tab) ?? 0) - tab.getBoundingClientRect().top;
           if (Math.abs(delta) < 1) return;
-          gsap.fromTo(tab, { y: delta }, { y: 0, duration: 0.52, ease: 'power3.out' });
+          tab.animate([{ translate: `0 ${delta}px` }, { translate: 'none' }], {
+            id: 'note-reorder', duration: 230, easing: 'cubic-bezier(.22,1,.36,1)'
+          });
         });
       }
-      window.setTimeout(() => moved.classList.remove('note-sort-chosen'), 820);
-      showToast('便签顺序已保存');
+      window.setTimeout(() => moved.classList.remove('note-sort-chosen'), 500);
     }
 
     /* --- 挂载动画（对齐 DockView 的 gsap.context / matchMedia） --- */
@@ -971,13 +1042,13 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
       }
       gsap
         .timeline()
-        .from(rail, { x: 80, autoAlpha: 0, duration: 0.8, delay: mountDelay, ease: 'back.out(1.2)' })
+        .fromTo(rail, { x: 80 }, { x: 0, duration: 0.8, delay: mountDelay, ease: 'back.out(1.2)' })
         .from(noteList.querySelectorAll('.note-tab'), { x: 24, autoAlpha: 0, duration: 0.45, stagger: 0.045, ease: 'power3.out' }, `-=0.42`)
-        .from(railControls.querySelectorAll('button'), { autoAlpha: 0, scale: 0.6, duration: 0.4, stagger: 0.1, ease: 'back.out(1.7)' }, '-=0.3')
+        .from(rail.querySelectorAll('.rail-controls button'), { autoAlpha: 0, scale: 0.6, duration: 0.4, stagger: 0.1, ease: 'back.out(1.7)' }, '-=0.3')
         .add(() => showControls());
     }
 
-    NOTES.slice(0, noteCount).forEach((note) => addNote({ ...note }));
+    NOTES.slice(0, noteCount).forEach((note, example) => addNote({ ...note, example }));
     setupSortable();
 
     if ('IntersectionObserver' in window) {
@@ -1002,103 +1073,61 @@ const RELEASE_PAGE_URL = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
     }
 
     return {
-      magnify,
-      revealActions(index) {
-        const item = items[clamp(1, items.length - 1, index)];
-        if (!item) return;
-        stopAuto();
-        magnify(items.indexOf(item));
-        actionNote = item._note;
-        item.classList.add('actions');
-        quickSetters.get(item)?.x(42 * peek() * inward());
-      },
-      openNote(index) {
-        const item = items[clamp(0, items.length - 1, index)];
-        stopAuto();
-        if (item) openNote(item._note);
-      },
-      flip() {
-        stopAuto();
-        settingsButton.click();
-      },
-      reorder() {
-        stopAuto();
-        reorderDemo();
-      },
-      reset() {
+      run(action) {
         markEngaged();
         resetRail();
-        closePanel();
-        closeCreate();
+        if (createOpen) saveDraft();
+        if (action === 'screens') {
+          if (dualScreen) {
+            leaveDualScreen();
+          } else {
+            dualScreen = true;
+            screen = side === 'left' ? 0 : 1;
+            edge = side;
+            screenY = undefined;
+            scene.classList.add('is-dual-screen');
+            applyScreen();
+            setCollapsed(true);
+            applyScreen();
+          }
+          return;
+        }
+        if (action === 'collapse') {
+          setCollapsed(!collapsed);
+          return;
+        }
+        setCollapsed(false);
+        if (action === 'reorder' || action === 'pin') {
+          closePanel();
+          if (action === 'reorder') reorderDemo();
+          else [1, 2].forEach((index) => pinNote(exampleNote(index)));
+          return;
+        }
+        const note = [1, 0, 2].map(exampleNote).find((note) => note && !pinned.has(note)) || exampleNote(1);
+        if (note) openNote(note);
       }
     };
   }
 
-  /* ---------------- 挂载 ---------------- */
-
-  const dockApis = [];
-  document.querySelectorAll('[data-dock-mount]').forEach((scene) => {
-    const count = Number(scene.dataset.notes) || NOTES.length;
-    const isHero = scene.closest('.hero') !== null;
-    dockApis.push(createDock(scene, count, { mountDelay: isHero ? 0.62 : 0.15 }));
-  });
-
-  /* ---------------- 交互步骤演示 ---------------- */
-
-  const stepList = document.querySelector('[data-steps]');
-  if (stepList && dockApis.length > 1) {
-    const demo = dockApis[1];
-    const steps = [...stepList.querySelectorAll('.step')];
-    let stepTimer = null;
-    const placeSelection = (animate = false) => {
-      const active = stepList.querySelector('.is-active');
-      if (!active) return;
-      const y = `${active.offsetTop}px`;
-      if (gsap && animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        gsap.to(stepList, { '--step-y': y, duration: .38, ease: 'power3.out', overwrite: true });
-      } else {
-        if (gsap) gsap.killTweensOf(stepList);
-        stepList.style.setProperty('--step-y', y);
-      }
-    };
-    if ('ResizeObserver' in window) new ResizeObserver(() => placeSelection()).observe(stepList);
-    else window.addEventListener('resize', () => placeSelection(), { passive: true });
-    document.fonts?.ready.then(() => placeSelection());
-
-    const run = (name) => {
-      window.clearTimeout(stepTimer);
-      demo.reset();
-      const captions = { magnify: ['01 / 靠近', '把指针移向右侧便签，感受距离带来的变化。'], actions: ['02 / 停留', '停留片刻，归档与删除出现在纸边。'], panel: ['03 / 展开', '点击纸边展开内容；也可以试着勾选任务。'], reorder: ['04 / 排序', '按住纸边再上下拖动，让常用便签更顺手。'] };
-      document.querySelector('[data-demo-state]').textContent = captions[name][0];
-      document.querySelector('[data-demo-caption]').textContent = captions[name][1];
-      if (name === 'magnify') demo.magnify(1);
-      if (name === 'actions') demo.revealActions(1);
-      if (name === 'panel') stepTimer = window.setTimeout(() => demo.openNote(1), 140);
-      if (name === 'reorder') stepTimer = window.setTimeout(() => demo.reorder(), 140);
-    };
-
-    steps.forEach((step) => {
-      step.querySelector('button').addEventListener('click', () => {
-        steps.forEach((other) => {
-          other.classList.toggle('is-active', other === step);
-          other.querySelector('button').setAttribute('aria-pressed', String(other === step));
-        });
-        placeSelection(true);
-        run(step.dataset.demo);
-      });
-      step.querySelector('button').addEventListener('keydown', (event) => {
-        const index = steps.indexOf(step);
-        const destinations = { ArrowDown: (index + 1) % steps.length, ArrowUp: (index + steps.length - 1) % steps.length, Home: 0, End: steps.length - 1 };
-        if (!(event.key in destinations)) return;
-        event.preventDefault();
-        const button = steps[destinations[event.key]].querySelector('button');
-        button.focus({ preventScroll: true });
-        button.click();
-      });
+  const scene = document.querySelector('[data-dock-mount]');
+  const controls = document.querySelector('[data-steps]');
+  if (scene && controls) {
+    const collapseButton = controls.querySelector('[data-demo="collapse"]');
+    const demo = createDock(scene, NOTES.length, {
+      onCollapse: (collapsed) => collapseButton.setAttribute('aria-pressed', String(collapsed))
     });
-
-    steps.forEach((step, i) => step.querySelector('button').setAttribute('aria-pressed', String(i === 0)));
-    placeSelection();
-    run('magnify');
+    controls.hidden = false;
+    controls.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-demo]');
+      if (button) demo.run(button.dataset.demo);
+    });
+    document.querySelector('a[href="#interactions"]').addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (location.hash !== '#interactions') history.pushState(null, '', '#interactions');
+      scene.closest('figure').scrollIntoView();
+      controls.querySelector('[data-demo="panel"]').focus({ preventScroll: true });
+      demo.run('panel');
+    });
   }
 })();
