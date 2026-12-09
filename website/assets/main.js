@@ -1,386 +1,423 @@
-
-
+/* Flank 官网 · 屏幕边缘便签栏的可操作复刻
+ *
+ * 几何、配色、动效常量均取自软件源码：
+ *   src/features/dock/layout.ts            尺寸与 hover 位移
+ *   src/features/dock/DockView.vue         rail / 控制按钮 / 收起启动器
+ *   src/features/dock/DockPanelView.vue    便签面板 / 钉住窗口 / 编辑器
+ *   src/features/notes/sortable.ts         拖拽排序参数
+ *   src/services/noteColorService.ts       便签纸色
+ *
+ * 预览页的增删改查全部落在内存数组里，不写数据库。
+ */
 (() => {
-  'use strict';
-
   const gsap = window.gsap;
+  const Sortable = window.Sortable;
+  const clamp = (min, max, value) => Math.min(max, Math.max(min, value));
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const clamp = gsap ? gsap.utils.clamp : (min, max, v) => Math.min(max, Math.max(min, v));
-  const mapRange = gsap
-    ? gsap.utils.mapRange
-    : (a, b, c, d, v) => c + (d - c) * clamp(0, 1, (v - a) / (b - a));
-  const esc = (v) =>
-    String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  /* ---------------- 顶栏 ---------------- */
+  /* ---------------- 下载入口 ---------------- */
 
-  const header = document.getElementById('siteHeader');
-  const onScroll = () => header.classList.toggle('is-scrolled', window.scrollY > 8);
-  onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
-
-  const SWATCHES = ['hsl(48 100% 74%)', 'hsl(12 100% 83%)', 'hsl(339 75% 84%)', 'hsl(262 100% 88%)', 'hsl(210 100% 84%)', 'hsl(160 54% 78%)'];
-  const NOTES = [
-    { title: '今日灵感', color: SWATCHES[1], body: '做一个能在下雨时用的散步地图。\n\n- 标出有屋檐的小路\n- 加上能坐一会儿的店' },
-    { title: '今天要做', color: SWATCHES[0], body: '- [x] 整理会议记录\n- [ ] 写完方案\n- [ ] 发给同事' },
-    { title: '阅读清单', color: SWATCHES[5], body: '周末想读的书\n\n- 设计中的设计\n- 看不见的城市' }
-  ];
-  const ICON = {
-    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
-    collapse: '<svg viewBox="0 0 24 24"><path d="m14 10 7-7m-7 1v6h6M10 14l-7 7m7-1v-6H4"/></svg>',
-    edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
-    done: '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>',
-    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21h-4v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3v-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3h4v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.4 9c.17.38.38.73.6 1 .28.34.67.54 1.1.6H21v4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>',
-    archive: '<svg viewBox="0 0 24 24"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg>',
-    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>',
-    close: '<svg viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></svg>',
-    pin: '<svg viewBox="0 0 24 24"><path d="M16 9V3H8v6l-3 5h14l-3-5ZM12 14v7"/></svg>',
-    task: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m7.5 12 3 3 6-7"/></svg>',
-    list: '<svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>'
+  const RELEASE_PAGE = 'https://github.com/qbbmnnnnnn/flank/releases/latest';
+  const downloadUrls = { windows: RELEASE_PAGE, mac: RELEASE_PAGE };
+  const downloadLinks = [...document.querySelectorAll('[data-download]')];
+  const metaLabels = {
+    windows: 'Windows 10 22H2 / Windows 11 · x64',
+    mac: 'macOS 15 或更高 · Apple Silicon'
   };
 
-  /* ---------------- Markdown ---------------- */
-
-  function renderInline(value) {
-    let out = esc(value);
-    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
-    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-    out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
-    return out;
+  function applyDownloadUrls() {
+    downloadLinks.forEach((link) => {
+      const platform = link.dataset.platform;
+      if (platform && downloadUrls[platform]) link.href = downloadUrls[platform];
+    });
+    Object.entries(metaLabels).forEach(([platform, text]) => {
+      const node = document.querySelector(`[data-download-meta="${platform}"]`);
+      if (node) node.textContent = text;
+    });
   }
 
-  function renderMarkdown(body) {
-    return String(body || '')
-      .split('\n')
-      .map((line, index) => {
-        const task = line.match(/^\s*(☐|☑)\s?(.*)$/) || line.match(/^\s*-\s*\[([ xX])\]\s?(.*)$/);
-        if (task) {
-          const checked = task[1] === '☑' || /x/i.test(task[1]);
-          return `<div class="preview-task${checked ? ' is-done' : ''}"><button class="preview-check${
-            checked ? ' is-checked' : ''
-          }" data-task-line="${index}" aria-label="${checked ? '标记为未完成' : '标记为完成'}"></button><span class="preview-task-copy">${renderInline(
-            task[2] || ''
-          )}</span></div>`;
-        }
-        const heading = line.match(/^(#{1,3})\s+(.*)$/);
-        if (heading) return `<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`;
-        const list = line.match(/^\s*[-*+]\s+(.*)$/);
-        if (list)
-          return `<div class="preview-list-item"><span class="preview-list-dot"></span><span>${renderInline(list[1])}</span></div>`;
-        const quote = line.match(/^>\s?(.*)$/);
-        if (quote) return `<blockquote>${renderInline(quote[1])}</blockquote>`;
-        return `<div class="preview-paragraph">${renderInline(line)}</div>`;
-      })
-      .join('');
+  async function loadLatestRelease() {
+    try {
+      const response = await fetch('https://api.github.com/repos/qbbmnnnnnn/flank/releases/latest');
+      if (!response.ok) return;
+      const release = await response.json();
+      const assets = release.assets ?? [];
+      const pick = (pattern) => assets.find((asset) => pattern.test(asset.name));
+      const windows = pick(/\.(msi|exe)$/i);
+      const mac = pick(/\.(dmg|pkg)$/i);
+      if (windows) downloadUrls.windows = windows.browser_download_url;
+      if (mac) downloadUrls.mac = mac.browser_download_url;
+      applyDownloadUrls();
+    } catch {
+      /* 离线或限流时保留 releases/latest 兜底链接 */
+    }
   }
 
-  /* ---------------- 便签栏 ---------------- */
+  applyDownloadUrls();
+  loadLatestRelease();
 
-  function createDock(scene, noteCount, options = {}) {
-    const mountDelay = options.mountDelay ?? 0.2;
+  /* ---------------- 便签纸色（noteColorService.ts） ---------------- */
+
+  const PAPER = {
+    lemon: 'hsl(48 100% 74%)',
+    peach: 'hsl(12 100% 83%)',
+    rose: 'hsl(339 75% 84%)',
+    lilac: 'hsl(262 100% 88%)',
+    sky: 'hsl(210 100% 84%)',
+    mint: 'hsl(160 54% 78%)'
+  };
+  const PAPER_INK = '#2f2a2b';
+  const PAPER_INK_SOFT = 'rgba(47, 42, 43, 0.7)';
+  const COLOR_IDS = Object.keys(PAPER);
+
+  /* ---------------- 初始便签（仅内存） ---------------- */
+
+  const SEED = [
+    { title: '今日灵感', color: 'lemon', body: '让工具像家具一样安静，像朋友一样及时。\n\n- 调整首页留白\n- 试试侧边吸附\n- 周五前完成原型' },
+    { title: '产品待办', color: 'peach', body: '## 高优先级\n\n- [ ] 纵向 Dock 动效\n- [ ] 便签快速唤起\n- [x] 本地自动保存' },
+    { title: '阅读清单', color: 'mint', body: '> 少一点窗口切换，多一点心无旁骛。\n\n- 《设计中的设计》\n- 《写给大家看的设计书》' }
+  ];
+
+  let uid = 0;
+  const nextId = () => `note-${++uid}`;
+  const clone = (note) => ({ id: nextId(), title: note.title, color: note.color, body: note.body });
+
+  /* ---------------- Markdown 预览（DockPanelView.vue 同款结构） ---------------- */
+
+  const esc = (text) => text.replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[char]));
+  const inline = (text) => esc(text)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+
+  function renderBody(body) {
+    const lines = String(body ?? '').split('\n');
+    let html = '';
+    lines.forEach((raw, index) => {
+      const line = raw.trimEnd();
+      if (!line.trim()) { html += '<p>&nbsp;</p>'; return; }
+      const heading = /^(#{1,3})\s+(.*)$/.exec(line);
+      if (heading) { html += `<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`; return; }
+      const task = /^\s*(?:☐|☑|-\s*\[( |x|X)\])\s?(.*)$/.exec(line);
+      if (task) {
+        const done = line.trim().startsWith('☑') || (task[1] && task[1].toLowerCase() === 'x');
+        html += `<div class="preview-task${done ? ' done' : ''}" data-line="${index}"><button type="button" aria-label="${done ? '标记未完成' : '标记完成'}"></button><span>${inline(task[2])}</span></div>`;
+        return;
+      }
+      const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+      if (bullet) { html += `<div class="preview-list"><i></i><span>${inline(bullet[1])}</span></div>`; return; }
+      const quote = /^>\s?(.*)$/.exec(line);
+      if (quote) { html += `<blockquote>${inline(quote[1])}</blockquote>`; return; }
+      html += `<p>${inline(line)}</p>`;
+    });
+    return html;
+  }
+
+  function toggleTaskLine(body, index) {
+    const lines = String(body).split('\n');
+    const line = lines[index];
+    if (line === undefined) return body;
+    if (/^\s*☐/.test(line)) lines[index] = line.replace('☐', '☑');
+    else if (/^\s*☑/.test(line)) lines[index] = line.replace('☑', '☐');
+    else lines[index] = line.replace(/^(\s*-\s*\[)( |x|X)(\])/, (all, open, mark, close) => `${open}${mark.toLowerCase() === 'x' ? ' ' : 'x'}${close}`);
+    return lines.join('\n');
+  }
+
+  function derivedTitle(body) {
+    const line = String(body ?? '').split('\n').find((value) => value.trim()) ?? '';
+    return line.replace(/^\s*(?:#{1,6}|[-*>]|☐|☑)\s*/, '').replace(/[*_`~]/g, '').slice(0, 28);
+  }
+
+  function displayTitle(title) {
+    const chars = Array.from(title || '未命名');
+    return chars.length > 5 ? `${chars.slice(0, 5).join('')}…` : (title || '未命名');
+  }
+
+  /* ---------------- 图标（与软件一致） ---------------- */
+
+  const ICON = {
+    collapse: '<svg viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+    archive: '<svg viewBox="0 0 24 24"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>'
+  };
+
+  /* ---------------- Dock 复刻 ---------------- */
+
+  const NOTE_HEIGHT = 126;
+  const NOTE_GAP = 2;
+  const NOTE_MARGIN_TOP = -16;
+  const LIST_PADDING = 28;
+  const PEEK_SCALE = 1;
+  const COLLAPSED_DRAG_THRESHOLD = 4;
+
+  function createDock(scene) {
+    if (!gsap) scene.classList.add('no-gsap');
+
+    const notes = SEED.map(clone);
+    const side = { value: 'right' };
+    const collapsed = { value: false };
+    let dockTransitioning = false;
+    let expandRequested = false;
+
+    const panelState = { mode: 'closed', noteId: null, isNew: false, draft: null, save: 'idle' };
+    let actionNoteId = null;
+    let peekNoteId = null;
+    const hoverTimers = new Map();
+    const quickSetters = new Map();
+    let controlsVisible = false;
+    let controlsHideTimer = null;
+    let controlsTimeline = null;
+    let railMoveFrame = null;
+    let pendingRailMove = null;
+    let sorting = false;
+    let dragEndedAt = 0;
+    let sortable = null;
+    let dragState = null;
+    let pinDrag = null;
+    let pinCascade = 0;
+    let topZ = 35;
+    let activePinnedId = null;
+    const pinnedWindows = new Map(); // id -> { node, mode, draft, save }
+
+    let requestSeq = 0;
+    let panelMotion = [];
+    let saveTimer = null;
+
+    const inward = () => (side.value === 'left' ? 1 : -1);
+    const isPinned = (id) => pinnedWindows.has(id);
+
+    /* ---- DOM ---- */
 
     const rail = document.createElement('aside');
     rail.className = 'dock-rail';
     rail.setAttribute('aria-label', '便签栏');
     rail.innerHTML = `
-      <div class="rail-controls rail-controls-top"><button class="adaptive-control" data-control="collapse" type="button" aria-label="收起便签栏">${ICON.collapse}</button></div>
+      <div class="rail-controls rail-controls-top">
+        <button class="adaptive-control" data-control="collapse" type="button" aria-label="收起便签栏" title="收起便签栏">${ICON.collapse}</button>
+      </div>
       <div class="note-list-shell"><div class="note-list"></div></div>
-      <div class="rail-controls rail-controls-bottom">
-        <span class="separator" role="separator"></span>
+      <div class="rail-controls"><span class="separator"></span>
         <button class="adaptive-control" data-control="add" type="button" aria-label="新建便签" title="新建便签">${ICON.plus}</button>
-
       </div>`;
+
+    const noteList = rail.querySelector('.note-list');
+    const addButton = rail.querySelector('[data-control="add"]');
+    const collapseButton = rail.querySelector('[data-control="collapse"]');
 
     const launcher = document.createElement('button');
     launcher.type = 'button';
-    launcher.className = 'dock-launcher';
+    launcher.className = 'collapsed-launcher';
     launcher.setAttribute('aria-label', '展开便签栏');
-    launcher.innerHTML = '<img src="assets/noty-logo.png" alt="" width="40" height="40" draggable="false">';
-    launcher.hidden = true;
+    launcher.innerHTML = '<img src="assets/noty-logo.png" alt="" draggable="false" />';
 
-    const panel = document.createElement('article');
-    panel.className = 'note-panel';
-    panel.setAttribute('aria-hidden', 'true');
-    panel.innerHTML = `
-      <div class="panel-toolbar">
-        <h3 class="panel-title"></h3>
-        <button class="panel-close panel-pin" type="button" aria-label="钉住便签" title="钉住便签">${ICON.pin}</button>
-        <button class="panel-close panel-edit" type="button" aria-label="编辑便签" title="编辑便签">${ICON.edit}</button>
-      </div>
-      <div class="panel-preview"><div class="panel-body"></div></div>
-      <div class="panel-editor" hidden>
-        <input class="panel-editor-title" aria-label="便签标题" placeholder="标题" maxlength="28">
-        <textarea class="panel-editor-body" aria-label="便签内容" placeholder="写点什么…"></textarea>
-      </div>`;
-    panel.inert = true;
+    const panelHost = document.createElement('div');
+    panelHost.className = 'dock-panel-window';
 
     const pinnedLayer = document.createElement('div');
     pinnedLayer.className = 'pinned-layer';
-    pinnedLayer.setAttribute('role', 'group');
-    pinnedLayer.setAttribute('aria-label', '已钉住的便签（网页演示）');
-    const pinned = new Map();
-
-    const backdrop = document.createElement('div');
-    backdrop.className = 'create-backdrop';
-    backdrop.innerHTML = `
-      <section class="create-dialog" role="dialog" aria-modal="true" aria-label="新建便签">
-        <header class="create-bar">
-          <div class="create-label"><b>新便签</b><span class="autosave-status" data-state="idle">刷新后不保留</span></div>
-          <div class="color-palette"></div>
-          <button class="panel-close" type="button" aria-label="关闭">${ICON.close}</button>
-        </header>
-        <input class="create-title" maxlength="28" placeholder="标题" aria-label="便签标题" />
-        <textarea class="create-body" placeholder="写点什么…" aria-label="便签内容"></textarea>
-        <footer class="markdown-bar">
-          <div class="format-tools">
-            <button class="format-btn" type="button" data-format="task" title="勾选事项">${ICON.task}</button>
-            <button class="format-btn" type="button" data-format="heading" title="标题">H</button>
-            <button class="format-btn" type="button" data-format="list" title="列表">${ICON.list}</button>
-          </div>
-        </footer>
-      </section>`;
 
     const toast = document.createElement('div');
     toast.className = 'toast';
     toast.setAttribute('role', 'status');
-    scene.append(rail, launcher, pinnedLayer, panel, backdrop, toast);
 
-    const noteList = rail.querySelector('.note-list');
-    const railControls = [...rail.querySelectorAll('.rail-controls')];
-    const addButton = rail.querySelector('[data-control="add"]');
+    scene.append(rail, panelHost, pinnedLayer, launcher, toast);
 
-    const palette = backdrop.querySelector('.color-palette');
-    const titleInput = backdrop.querySelector('.create-title');
-    const bodyInput = backdrop.querySelector('.create-body');
-    const autosave = backdrop.querySelector('.autosave-status');
+    /* ---- Toast ---- */
 
-    SWATCHES.forEach((color, index) => {
-      const swatch = document.createElement('button');
-      swatch.type = 'button';
-      swatch.className = `color-swatch${index === 0 ? ' is-selected' : ''}`;
-      swatch.dataset.color = color;
-      swatch.style.setProperty('--swatch', color);
-      swatch.setAttribute('aria-label', `便签颜色 ${color}`);
-      palette.appendChild(swatch);
-    });
-
-    const items = [];
-    const quickSetters = new Map();
-    const hoverTimers = new Map();
-    let side = 'right';
-    let activeNote = null;
-    let actionNote = null;
-    let peekNote = null;
-    let controlsVisible = false;
-    let panelOpen = false;
-    let createOpen = false;
-    let selectedColor = SWATCHES[0];
-    let controlsTl = null;
-    let panelTl = null;
-    let controlsHideTimer = null;
-    let autoTimer = null;
-    let introPlayed = false;
-    let userEngaged = false;
     let toastTimer = null;
-    let autosaveTimer = null;
-    let mounted = false;
-    let sortable = null;
-    let sorting = false;
-    let dragEndedAt = 0;
-    let reorderToggle = false;
+    function showToast(text) {
+      toast.textContent = text;
+      toast.classList.add('is-visible');
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => toast.classList.remove('is-visible'), 1800);
+    }
 
-    const inward = () => (side === 'left' ? 1 : -1);
-    const peek = () => (Number.parseFloat(getComputedStyle(scene).getPropertyValue('--rail')) || 104) / 104;
-    const tabOf = (note) => items.find((tab) => tab._note === note);
+    /* ---- 尺寸：list-target 与 dockLayout() 同一算法 ---- */
 
-    /* 列表高度：与 dockLayout() 同一套算法 */
-    const step = 126 + 2 - 16;
-    scene.style.setProperty('--list-target', `${28 + 126 + (Math.max(1, noteCount) - 1) * step}px`);
+    function listTarget() {
+      const count = Math.max(1, notes.length);
+      const step = NOTE_HEIGHT + NOTE_GAP + NOTE_MARGIN_TOP;
+      return LIST_PADDING + NOTE_HEIGHT + (count - 1) * step;
+    }
+
+    function applyMetrics() {
+      const target = `${listTarget()}px`;
+      scene.style.setProperty('--list-target', target);
+      rail.style.setProperty('--list-target', target);
+    }
+
+    /* ---- GSAP 动画辅助 ---- */
+
+    function runMotion(animation) {
+      return new Promise((resolve) => {
+        const entry = { animation, finish: resolve };
+        panelMotion.push(entry);
+        animation.eventCallback('onComplete', () => {
+          panelMotion = panelMotion.filter((item) => item !== entry);
+          resolve();
+        });
+      });
+    }
+
+    function stopPanelMotion() {
+      for (const entry of panelMotion) {
+        entry.animation.progress(1);
+        entry.finish();
+      }
+      panelMotion = [];
+      const panel = panelHost.querySelector('.note-panel');
+      if (gsap && panel) gsap.killTweensOf(panel);
+    }
+
+    function animateVisibility(target, vars) {
+      if (!gsap || reduceMotion) {
+        if (gsap) gsap.set(target, { ...vars, duration: 0, onComplete: undefined });
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        gsap.to(target, { ...vars, overwrite: 'auto', onComplete: resolve });
+      });
+    }
+
+    /* ---- quickTo（DockView.vue L274-288） ---- */
 
     function setupQuickSetters() {
-      quickSetters.clear();
+      if (!gsap || sorting) return;
       const tabs = [...noteList.querySelectorAll('.note-tab')];
-      if (gsap) {
-        const duration = reduceMotion ? 0 : 0.34;
-        tabs.forEach((item) => {
-          quickSetters.set(item, {
-            x: gsap.quickTo(item, 'x', { duration, ease: 'power3.out' }),
-            scaleX: gsap.quickTo(item, 'scaleX', { duration, ease: 'power3.out' }),
-            scaleY: gsap.quickTo(item, 'scaleY', { duration, ease: 'power3.out' })
-          });
-        });
-        return;
+      const live = new Set(tabs);
+      for (const el of [...quickSetters.keys()]) {
+        if (!live.has(el)) quickSetters.delete(el);
       }
-      tabs.forEach((item) => {
-        const s = { x: 0, sx: 1, sy: 1 };
-        const apply = () => {
-          item.style.transform = `translateX(${s.x}px) scale(${s.sx}, ${s.sy})`;
-        };
+      for (const item of tabs) {
+        if (quickSetters.has(item)) continue;
+        const duration = reduceMotion ? 0 : 0.34;
         quickSetters.set(item, {
-          x: (v) => { s.x = v; apply(); },
-          scaleX: (v) => { s.sx = v; apply(); },
-          scaleY: (v) => { s.sy = v; apply(); }
+          x: gsap.quickTo(item, 'x', { duration, ease: 'power3.out' }),
+          scaleX: gsap.quickTo(item, 'scaleX', { duration, ease: 'power3.out' }),
+          scaleY: gsap.quickTo(item, 'scaleY', { duration, ease: 'power3.out' })
         });
-      });
+      }
     }
 
-    function displayTitle(title) {
-      const chars = Array.from(title);
-      return chars.length > 5 ? `${chars.slice(0, 5).join('')}…` : title;
-    }
-
-    function addNote(note, atTop = false) {
-      const item = document.createElement('div');
-      item.className = 'note-tab';
-      item.setAttribute('role', 'button');
-      item.setAttribute('tabindex', '0');
-      item.setAttribute('aria-label', `打开${note.title}`);
-      item.innerHTML = `
-        <span class="paper" style="--paper:${note.color}">
-          <span class="title">${esc(displayTitle(note.title))}</span>
-          <span class="quick-actions">
-            <button type="button" data-action="archive" title="归档" aria-label="归档">${ICON.archive}</button>
-            <button type="button" data-action="delete" title="删除" aria-label="删除">${ICON.trash}</button>
-          </span>
-        </span>`;
-      item._note = note;
-      if (atTop) noteList.prepend(item);
-      else noteList.appendChild(item);
-      items.splice(atTop ? 0 : items.length, 0, item);
-
-      item.addEventListener('pointerenter', () => beginHover(note));
-      item.addEventListener('pointerleave', () => endHover(note));
-      item.addEventListener('click', (event) => {
-        if (event.target.closest('.quick-actions')) return;
-        // 排序刚结束时的 click 不当作打开，和项目里 160ms 的判定一致
-        if (sorting || Date.now() - dragEndedAt < 160) return;
-        stopAuto();
-        openNote(note);
-      });
-      item.addEventListener('keydown', (event) => {
-        if (event.target !== item || (event.key !== 'Enter' && event.key !== ' ')) return;
-        event.preventDefault();
-        openNote(note);
-      });
-      item.querySelectorAll('.quick-actions button').forEach((button) => {
-        button.addEventListener('click', (event) => {
-          event.stopPropagation();
-          showToast(button.dataset.action === 'archive' ? '网页仅预览归档入口' : '网页仅预览删除入口');
-        });
-      });
-      setupQuickSetters();
-      return item;
-    }
-
-    /* --- 距离驱动放大（对齐 onRailMove） --- */
-
-    rail.addEventListener('pointermove', (event) => {
-      if (sorting) return;
-      showControls();
+    function restTabTransform(id) {
       const direction = inward();
-      const k = peek();
-      const hovered = event.target.closest('.note-tab');
+      if (id && isPinned(id)) return { x: 24 * PEEK_SCALE * direction, scale: 1.08 };
+      if (id && id === panelState.noteId) return { x: 20 * PEEK_SCALE * direction, scale: 1 };
+      return { x: 0, scale: 1 };
+    }
+
+    function applyRestTransforms() {
+      if (sorting) return;
+      noteList.querySelectorAll('.note-tab').forEach((tab) => {
+        const id = tab.dataset.id;
+        const rest = restTabTransform(id);
+        const setter = quickSetters.get(tab);
+        if (setter) {
+          setter.scaleX(rest.scale);
+          setter.scaleY(rest.scale);
+          setter.x(rest.x);
+        } else {
+          tab.style.transform = `translateX(${rest.x}px) scale(${rest.scale})`;
+        }
+      });
+    }
+
+    function syncTabClasses() {
+      noteList.querySelectorAll('.note-tab').forEach((tab) => {
+        const id = tab.dataset.id;
+        tab.classList.toggle('active', panelState.noteId === id);
+        tab.classList.toggle('pinned', isPinned(id));
+        tab.classList.toggle('actions', actionNoteId === id);
+      });
+    }
+
+    /* ---- 磁吸距离缩放（DockView.vue L706-745） ---- */
+
+    function flushRailMove() {
+      railMoveFrame = null;
+      const move = pendingRailMove;
+      pendingRailMove = null;
+      if (!move || sorting) return;
+      const direction = inward();
+      const hovered = move.hovered;
+      const tabs = [...noteList.querySelectorAll('.note-tab')];
       let nearest = null;
       let nearestDistance = Number.POSITIVE_INFINITY;
 
-      items.forEach((item) => {
-        const rect = item.getBoundingClientRect();
-        const distance = Math.abs(event.clientY - (rect.top + rect.height / 2));
-        const influence = clamp(0, 1, 1 - distance / (132 * k));
-        const scale = 1 + influence * 0.14;
-        let x = mapRange(0, 1, 0, 24 * k * direction, influence);
-        if (item._note === activeNote) x += 20 * k * direction;
-        if (pinned.has(item._note)) x += 24 * k * direction;
-        if (item === hovered) {
-          x = mapRange(0, 1, 0, 4 * k * direction, influence);
-          x += (actionNote === item._note ? 42 : 20) * k * direction;
+      for (const tab of tabs) {
+        const id = tab.dataset.id;
+        const pinned = Boolean(id && isPinned(id));
+        const rect = tab.getBoundingClientRect();
+        const distance = Math.abs(move.clientY - (rect.top + rect.height / 2));
+        const influence = clamp(0, 1, 1 - distance / (132 * PEEK_SCALE));
+        const baseScale = 1 + influence * 0.14;
+        const scale = pinned ? Math.max(1.08, baseScale) : baseScale;
+        let x = influence * 24 * PEEK_SCALE * direction;
+        if (id === panelState.noteId) x += 20 * PEEK_SCALE * direction;
+        else if (pinned) {
+          const pinnedPull = (24 + influence * 10) * PEEK_SCALE * direction;
+          x = direction > 0 ? Math.max(x, pinnedPull) : Math.min(x, pinnedPull);
         }
-        const setter = quickSetters.get(item);
+        if (tab === hovered && id) {
+          x = influence * 4 * PEEK_SCALE * direction;
+          x += (actionNoteId === id ? 42 : 20) * PEEK_SCALE * direction;
+        }
+        const setter = quickSetters.get(tab);
         if (setter) {
           setter.scaleX(scale);
           setter.scaleY(scale);
           setter.x(x);
+        } else {
+          tab.style.transform = `translateX(${x}px) scale(${scale})`;
         }
         if (distance < nearestDistance) {
-          nearest = item;
+          nearest = tab;
           nearestDistance = distance;
         }
-      });
-      items.forEach((item) =>
-        item.classList.toggle('nearest', item === nearest && nearestDistance < 58 * k)
-      );
-    });
+      }
+      tabs.forEach((tab) => tab.classList.toggle('nearest', tab === nearest && nearestDistance < 58 * PEEK_SCALE));
+    }
 
-    rail.addEventListener('pointerleave', () => {
-      resetRail();
-      window.clearTimeout(controlsHideTimer);
-      controlsHideTimer = window.setTimeout(() => hideControls(), 1200);
-    });
-    noteList.addEventListener('pointerenter', showControls);
+    function queueRailMove(clientY, hovered) {
+      if (sorting) return;
+      showControls();
+      pendingRailMove = { clientY, hovered };
+      if (railMoveFrame !== null) return;
+      railMoveFrame = window.requestAnimationFrame(flushRailMove);
+    }
 
     function resetRail() {
-      actionNote = null;
-      peekNote = null;
-      items.forEach((item) => {
-        item.classList.remove('nearest', 'actions');
-        const setter = quickSetters.get(item);
-        if (!setter) return;
-        const fixed = pinned.has(item._note);
-        setter.scaleX(fixed ? 1.08 : 1);
-        setter.scaleY(fixed ? 1.08 : 1);
-        setter.x((fixed ? 24 : item._note === activeNote ? 20 : 0) * peek() * inward());
+      actionNoteId = null;
+      peekNoteId = null;
+      syncTabClasses();
+      noteList.querySelectorAll('.note-tab').forEach((tab) => {
+        tab.classList.remove('nearest');
       });
+      applyRestTransforms();
     }
 
-    function beginHover(note) {
-      window.clearTimeout(hoverTimers.get(note.title));
-      stopAuto();
-      markEngaged();
-      peekNote = note;
-      const item = tabOf(note);
-      if (item) quickSetters.get(item)?.x(20 * peek() * inward());
-      hoverTimers.set(
-        note.title,
-        window.setTimeout(() => {
-          if (peekNote !== note) return;
-          actionNote = note;
-          const current = tabOf(note);
-          if (current) {
-            current.classList.add('actions');
-            quickSetters.get(current)?.x(42 * peek() * inward());
-          }
-        }, 1000)
-      );
-    }
-
-    function endHover(note) {
-      window.clearTimeout(hoverTimers.get(note.title));
-      if (peekNote === note) peekNote = null;
-      if (actionNote === note) actionNote = null;
-      const item = tabOf(note);
-      if (item) {
-        item.classList.remove('actions');
-        quickSetters.get(item)?.x((pinned.has(note) ? 24 : note === activeNote ? 20 : 0) * peek() * inward());
-      }
-    }
-
-    /* --- 控制按钮入场（对齐 buildControlsTimeline） --- */
+    /* ---- 控制按钮入/退场（DockView.vue L792-852） ---- */
 
     function buildControlsTimeline() {
-      const actions = [...rail.querySelectorAll('.rail-controls button')];
-      controlsTl?.kill();
-      gsap.killTweensOf([...railControls, ...actions]);
+      if (!gsap) return;
+      const controls = rail.querySelector('.rail-controls:not(.rail-controls-top)');
+      const collapse = rail.querySelector('.rail-controls-top');
+      const collapseAction = collapse?.querySelector(':scope > button');
+      const actions = [...(controls?.querySelectorAll(':scope > button') ?? [])];
+      controlsTimeline?.kill();
+      gsap.killTweensOf([collapse, collapseAction, controls, ...actions].filter(Boolean));
       const duration = reduceMotion ? 0 : 0.42;
-      controlsTl = gsap
-        .timeline({ paused: true, defaults: { overwrite: 'auto' } })
-        .fromTo(railControls, { autoAlpha: 0, x: 18 * -inward() }, { autoAlpha: 1, x: 0, duration: duration * 0.55, ease: 'power2.out' }, 0)
-        .fromTo(
-          actions,
-          { autoAlpha: 0, y: -30, scale: 0.76 },
-          { autoAlpha: 1, y: 0, scale: 1, duration, stagger: reduceMotion ? 0 : 0.12, ease: 'back.out(1.9)' },
-          reduceMotion ? 0 : 0.08
-        );
+      const startAt = reduceMotion ? 0 : 0.08;
+      controlsTimeline = gsap.timeline({ paused: true, defaults: { overwrite: 'auto' } })
+        .fromTo([collapse, controls].filter(Boolean), { autoAlpha: 0, x: 18 * -inward() }, { autoAlpha: 1, x: 0, duration: duration * 0.55, ease: 'power2.out' }, 0)
+        .fromTo(actions, { autoAlpha: 0, y: -30, scale: 0.76 }, { autoAlpha: 1, y: 0, scale: 1, duration, stagger: reduceMotion ? 0 : 0.12, ease: 'back.out(1.9)' }, startAt);
+      if (collapseAction) {
+        controlsTimeline.fromTo(collapseAction, { autoAlpha: 0, y: 30, scale: 0.76 }, { autoAlpha: 1, y: 0, scale: 1, duration, ease: 'back.out(1.9)' }, startAt);
+      }
     }
 
     function showControls() {
@@ -388,568 +425,823 @@
       if (controlsVisible) return;
       controlsVisible = true;
       rail.classList.add('controls-visible');
-      if (!gsap) return;
-      if (!controlsTl) buildControlsTimeline();
-      controlsTl.play();
+      if (gsap) {
+        if (!controlsTimeline) buildControlsTimeline();
+        controlsTimeline?.play();
+      }
     }
 
-    function hideControls() {
+    function hideControls(force = false) {
       window.clearTimeout(controlsHideTimer);
       controlsVisible = false;
       rail.classList.remove('controls-visible');
       if (!gsap) return;
-      controlsTl?.reverse();
-    }
-
-    /* --- 卡片入场 / 退场（对齐 playPanelEntrance / playPanelExit） --- */
-
-    function playPanelEntrance() {
-      if (!gsap) {
-        panel.style.opacity = '1';
-        panel.style.visibility = 'visible';
-        panel.getAnimations().forEach((animation) => animation.cancel());
-        if (!reduceMotion) {
-          panel.animate([
-            { opacity: 0, transform: `translateX(${-inward() * 90}px) rotate(${-inward() * 5}deg)` },
-            { opacity: 1, transform: 'none' }
-          ], { duration: 520, easing: 'cubic-bezier(.22,1,.36,1)' });
-        }
+      if (force || reduceMotion) {
+        controlsTimeline?.kill();
+        controlsTimeline = null;
+        const controls = rail.querySelector('.rail-controls:not(.rail-controls-top)');
+        const collapse = rail.querySelector('.rail-controls-top');
+        const collapseAction = collapse?.querySelector(':scope > button');
+        const actions = [...(controls?.querySelectorAll(':scope > button') ?? [])];
+        gsap.set([collapse, collapseAction, controls, ...actions].filter(Boolean), { autoAlpha: 0 });
         return;
       }
-      panelTl?.kill();
-      gsap.killTweensOf(panel);
-      if (reduceMotion) {
-        gsap.set(panel, { clearProps: 'transform', autoAlpha: 1 });
-        return;
+      controlsTimeline?.reverse();
+    }
+
+    /* ---- 便签纸边渲染与绑定 ---- */
+
+    const tiltFor = (index) => [-1.8, 0.9, -1.1, 1.25, -1.35][index] ?? -1;
+
+    function findTab(id) {
+      return noteList.querySelector(`.note-tab[data-id="${id}"]`);
+    }
+
+    function beginHover(id) {
+      if (sorting) return;
+      window.clearTimeout(hoverTimers.get(id));
+      peekNoteId = id;
+      const tab = findTab(id);
+      if (tab) {
+        const targetX = (isPinned(id) ? 24 : 20) * PEEK_SCALE * inward();
+        const setter = quickSetters.get(tab);
+        if (setter) setter.x(targetX);
       }
-      const direction = inward();
-      gsap.set(panel, {
-        x: -(panel.offsetWidth + 128) * direction,
-        rotation: -9 * direction,
-        autoAlpha: 0,
-        transformOrigin: side === 'left' ? 'left 42%' : 'right 42%'
-      });
-      panelTl = gsap
-        .timeline({ defaults: { overwrite: 'auto' } })
-        .set(panel, { autoAlpha: 1 })
-        .to(panel, { x: 12 * direction, rotation: 2.2 * direction, duration: 0.56, ease: 'power3.out' })
-        .to(panel, { x: 0, rotation: 0, duration: 0.3, ease: 'back.out(1.7)' });
+      const timer = window.setTimeout(() => {
+        if (peekNoteId !== id) return;
+        actionNoteId = id;
+        syncTabClasses();
+        const current = findTab(id);
+        const setter = current && quickSetters.get(current);
+        if (setter) setter.x(42 * PEEK_SCALE * inward());
+      }, 1000);
+      hoverTimers.set(id, timer);
     }
 
-    function playPanelExit(immediate) {
-      panelTl?.kill();
-      gsap?.killTweensOf(panel);
-      if (!gsap || reduceMotion || immediate) {
-        panel.getAnimations().forEach((animation) => animation.cancel());
-        panel.style.opacity = '0';
-        panel.style.visibility = 'hidden';
-        return;
-      }
-      gsap.to(panel, {
-        autoAlpha: 0,
-        x: 42 * -inward(),
-        rotation: 2.5 * -inward(),
-        duration: 0.2,
-        ease: 'power2.in'
-      });
-    }
-
-    function updatePanelState() {
-      scene.classList.toggle('has-open-note', panelOpen || pinned.size > 0);
-    }
-
-    function fillPanel(card, note) {
-      card.querySelector('.panel-title').textContent = note.title;
-      card.querySelector('.panel-body').innerHTML = renderMarkdown(note.body);
-      card.style.setProperty('--panel-paper', note.color);
-    }
-
-    function setEditing(card, note, editing, focus = false) {
-      const editor = card.querySelector('.panel-editor');
-      const preview = card.querySelector('.panel-preview');
-      const edit = card.querySelector('.panel-edit');
-      const title = editor.querySelector('input');
-      const body = editor.querySelector('textarea');
-      if (editing) {
-        title.value = note.title;
-        body.value = note.body;
-      } else if (!editor.hidden) {
-        note.title = title.value.trim() || note.title;
-        note.body = body.value;
-        const tab = tabOf(note);
-        tab?.setAttribute('aria-label', `打开${note.title}`);
-        if (tab) tab.querySelector('.title').textContent = displayTitle(note.title);
-        fillPanel(card, note);
-      }
-      card.classList.toggle('is-editing', editing);
-      editor.hidden = !editing;
-      preview.hidden = editing;
-      edit.innerHTML = editing ? ICON.done : ICON.edit;
-      edit.setAttribute('aria-label', editing ? '完成编辑' : '编辑便签');
-      edit.title = edit.getAttribute('aria-label');
-      if (focus && editing) title.focus({ preventScroll: true });
-    }
-
-    function openNote(note, { automatic = false } = {}) {
-      if (createOpen) return;
-      if (!automatic) markEngaged();
-      if (panelOpen && activeNote === note) {
-        setEditing(panel, note, !panel.classList.contains('is-editing'), true);
-        return;
-      }
-      const pinnedCard = pinned.get(note);
-      if (pinnedCard) {
-        closePanel();
-        if (pinnedLayer.lastElementChild === pinnedCard && pinnedCard.contains(document.activeElement)) {
-          setEditing(pinnedCard, note, !pinnedCard.classList.contains('is-editing'), true);
+    function endHover(id) {
+      window.clearTimeout(hoverTimers.get(id));
+      if (sorting) return;
+      if (peekNoteId === id) peekNoteId = null;
+      if (actionNoteId === id) actionNoteId = null;
+      syncTabClasses();
+      const tab = findTab(id);
+      if (tab) {
+        const rest = restTabTransform(id);
+        const setter = quickSetters.get(tab);
+        if (setter) {
+          setter.scaleX(rest.scale);
+          setter.scaleY(rest.scale);
+          setter.x(rest.x);
         } else {
-          pinnedLayer.append(pinnedCard);
-          pinnedCard.querySelector('.panel-pin').focus({ preventScroll: true });
+          tab.style.transform = `translateX(${rest.x}px) scale(${rest.scale})`;
+        }
+      }
+    }
+
+    function renderTabs() {
+      applyMetrics();
+      hoverTimers.forEach((timer) => window.clearTimeout(timer));
+      hoverTimers.clear();
+      quickSetters.clear();
+      noteList.innerHTML = notes.map((note, index) => `
+        <div class="note-tab${panelState.noteId === note.id ? ' active' : ''}${isPinned(note.id) ? ' pinned' : ''}${actionNoteId === note.id ? ' actions' : ''}"
+             data-id="${note.id}" role="button" tabindex="0" draggable="false"
+             aria-label="打开${esc(note.title || '未命名')}"
+             style="--tilt:${tiltFor(index)}deg;--paper:${PAPER[note.color] ?? PAPER.lemon}">
+          <span class="paper">
+            <span class="title">${esc(displayTitle(note.title))}</span>
+            <span class="quick-actions">
+              <button type="button" data-act="archive" title="归档" aria-label="归档">${ICON.archive}</button>
+              <button type="button" data-act="delete" title="删除" aria-label="删除">${ICON.trash}</button>
+            </span>
+          </span>
+        </div>`).join('');
+      bindTabs();
+      setupQuickSetters();
+      applyRestTransforms();
+      refreshSortable();
+    }
+
+    function bindTabs() {
+      noteList.querySelectorAll('.note-tab').forEach((tab) => {
+        const id = tab.dataset.id;
+        tab.addEventListener('pointerenter', () => beginHover(id));
+        tab.addEventListener('pointerleave', () => endHover(id));
+        tab.addEventListener('click', (event) => {
+          if (event.target.closest('.quick-actions')) return;
+          if (sorting || Date.now() - dragEndedAt < 160) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          openNote(id);
+        });
+        tab.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          openNote(id);
+        });
+        tab.querySelectorAll('.quick-actions button').forEach((button) => {
+          button.addEventListener('click', (event) => {
+            event.stopPropagation();
+            removeNote(id, button.dataset.act);
+          });
+        });
+      });
+    }
+
+    rail.addEventListener('pointermove', (event) => {
+      const hovered = event.target.closest('.note-tab');
+      queueRailMove(event.clientY, hovered);
+    });
+
+    rail.addEventListener('pointerleave', () => {
+      if (railMoveFrame !== null) window.cancelAnimationFrame(railMoveFrame);
+      railMoveFrame = null;
+      pendingRailMove = null;
+      resetRail();
+      window.clearTimeout(controlsHideTimer);
+      controlsHideTimer = window.setTimeout(() => hideControls(), 1200);
+    });
+
+    noteList.addEventListener('pointerenter', showControls);
+
+    /* ---- 临时增删改查（不落库） ---- */
+
+    function removeNote(id, act) {
+      const index = notes.findIndex((note) => note.id === id);
+      if (index < 0) return;
+      const [removed] = notes.splice(index, 1);
+      if (panelState.noteId === id) void closePanel(true);
+      if (isPinned(id)) void unpinNote(id, true);
+      if (actionNoteId === id) actionNoteId = null;
+      if (peekNoteId === id) peekNoteId = null;
+      renderTabs();
+      showToast(act === 'archive' ? `“${removed.title || '未命名'}”已归档` : `“${removed.title || '未命名'}”已移到最近删除`);
+    }
+
+    async function createNote() {
+      if (collapsed.value) await expandDock();
+      if (panelState.mode === 'edit' && panelState.isNew) {
+        await closePanel();
+        return;
+      }
+      const seq = ++requestSeq;
+      stopPanelMotion();
+      if (panelState.mode === 'edit') commitPanelDraft(false);
+      const wasOpen = panelState.mode !== 'closed';
+      if (wasOpen) {
+        await animateOutCurrent();
+        if (seq !== requestSeq) return;
+      }
+      const color = COLOR_IDS[Math.floor(Math.random() * COLOR_IDS.length)];
+      const note = { id: nextId(), title: '', color, body: '' };
+      notes.unshift(note);
+      panelState.mode = 'edit';
+      panelState.noteId = note.id;
+      panelState.isNew = true;
+      panelState.draft = { title: '', body: '', color };
+      panelState.save = 'idle';
+      addButton.classList.add('selected');
+      renderTabs();
+      renderPanel();
+      const panel = panelHost.querySelector('.note-panel');
+      if (panel) playPanelEntrance(panel);
+      panelHost.querySelector('.editor-title')?.focus();
+      showToast('已新建便签');
+    }
+
+    /* ---- 便签面板：入场 / 切换 / 退场（DockPanelView.vue L233-306） ---- */
+
+    function activeNote() {
+      return notes.find((note) => note.id === panelState.noteId) ?? null;
+    }
+
+    function playPanelEntrance(panel) {
+      if (!gsap || reduceMotion) return;
+      gsap.set(panel, { clearProps: 'transform,opacity,visibility' });
+      const direction = inward();
+      const offscreenX = -(panel.offsetWidth + 128) * direction;
+      gsap.set(panel, {
+        x: offscreenX,
+        rotation: -9 * direction,
+        opacity: 0,
+        transformOrigin: side.value === 'left' ? 'left 42%' : 'right 42%'
+      });
+      const entrance = gsap.timeline({ defaults: { overwrite: 'auto' } })
+        .to(panel, { opacity: 1, x: 12 * direction, rotation: 2.2 * direction, duration: 0.56, ease: 'power3.out' })
+        .to(panel, { x: 0, rotation: 0, duration: 0.3, ease: 'back.out(1.7)', clearProps: 'transform,opacity,visibility' });
+      void runMotion(entrance);
+    }
+
+    async function animateOutCurrent() {
+      const panel = panelHost.querySelector('.note-panel');
+      if (!gsap || !panel || reduceMotion) return;
+      const direction = inward();
+      const offscreenX = -(panel.offsetWidth + 128) * direction;
+      const exit = gsap.timeline({ defaults: { overwrite: 'auto' } })
+        .to(panel, { x: 10 * direction, rotation: -1.5 * direction, duration: 0.1, ease: 'power1.out' })
+        .to(panel, { x: offscreenX, rotation: 8 * direction, autoAlpha: 0, duration: 0.28, ease: 'power3.in' });
+      await runMotion(exit);
+    }
+
+    async function playPanelExit() {
+      const panel = panelHost.querySelector('.note-panel');
+      if (!gsap || !panel || reduceMotion) return;
+      const exit = gsap.to(panel, { autoAlpha: 0, x: 42 * -inward(), rotation: 2.5 * -inward(), duration: 0.2, ease: 'power2.in' });
+      await runMotion(exit);
+    }
+
+    function previewMarkup(note, pinned = false) {
+      return `
+        <article class="note-panel preview${pinned ? ' pinned' : ''}">
+          <header class="panel-header"${pinned ? ' title="拖动顶部栏移动便签"' : ''}>
+            <h1>${esc(note.title || '未命名')}</h1>
+            <div class="panel-actions">
+              <button class="pin-button${pinned ? ' pinned' : ''}" data-action="${pinned ? 'unpin' : 'pin'}" type="button" aria-pressed="${pinned}" aria-label="${pinned ? '取消钉住' : '钉在桌面'}" title="${pinned ? '取消钉住' : '钉在桌面'}"><span class="pin-label">${pinned ? '取消置顶' : '置顶'}</span></button>
+              <button data-action="edit" type="button" aria-label="编辑便签" title="编辑">${ICON.edit}</button>
+            </div>
+          </header>
+          <div class="preview-body">${renderBody(note.body)}</div>
+        </article>`;
+    }
+
+    function editorMarkup(draft, isNewFlag, saveStatus, pinned = false) {
+      const swatches = COLOR_IDS.map((id) => `<button type="button" data-color="${id}" class="${id === draft.color ? 'is-active' : ''}" style="--swatch:${PAPER[id]}" aria-label="${id}"></button>`).join('');
+      const stateText = saveStatus === 'saving' ? '自动保存中…' : saveStatus === 'saved' ? '已自动保存' : '自动保存';
+      return `
+        <article class="note-panel edit${pinned ? ' pinned' : ''}">
+          <header class="editor-header"${pinned ? ' title="拖动顶部栏移动便签"' : ''}>
+            <div><b>${isNewFlag ? '新便签' : '编辑便签'}</b><span class="save-state ${saveStatus}"><i></i>${stateText}</span></div>
+            <div class="editor-header-actions">
+              <div class="dock-color-picker">${swatches}</div>
+              <button class="pin-button${pinned ? ' pinned' : ''}" data-action="${pinned ? 'unpin' : 'pin'}" type="button" aria-pressed="${pinned}" aria-label="${pinned ? '取消钉住' : '钉在桌面'}" title="${pinned ? '取消钉住' : '钉在桌面'}"><span class="pin-label">${pinned ? '取消置顶' : '置顶'}</span></button>
+              <button class="header-icon-button" data-action="finish-edit" type="button" aria-label="完成编辑" title="完成编辑">${ICON.check}</button>
+            </div>
+          </header>
+          <input class="editor-title" maxlength="28" placeholder="标题" value="${esc(draft.title)}" />
+          <div class="editor-body-shell"><textarea class="editor-body" placeholder="写下此刻的想法…">${esc(draft.body)}</textarea></div>
+          <footer class="format-bar">
+            <button type="button" data-format="task" title="插入任务">☑</button><i></i>
+            <button type="button" data-format="heading" title="标题">H</button>
+            <button type="button" data-format="bold" title="粗体"><b>B</b></button>
+            <button type="button" data-format="list" title="切换列表">•</button>
+          </footer>
+        </article>`;
+    }
+
+    function renderPanel() {
+      const note = activeNote();
+      if (panelState.mode === 'closed' || !note) {
+        panelHost.innerHTML = '';
+        panelHost.classList.remove('open');
+        addButton.classList.remove('selected');
+        return;
+      }
+      const paper = PAPER[panelState.draft?.color ?? note.color] ?? PAPER.lemon;
+      const isEdit = panelState.mode === 'edit';
+      addButton.classList.toggle('selected', isEdit && panelState.isNew);
+      panelHost.classList.add('open', 'edge-staged');
+      panelHost.innerHTML = `<button class="panel-dismiss-layer" type="button" aria-label="关闭便签"></button>${isEdit ? editorMarkup(panelState.draft, panelState.isNew, panelState.save, false) : previewMarkup(note, false)}`;
+      panelHost.style.setProperty('--paper', paper);
+      panelHost.style.setProperty('--paper-ink', PAPER_INK);
+      panelHost.style.setProperty('--paper-ink-soft', PAPER_INK_SOFT);
+      bindPanel();
+    }
+
+    function popAfterEdit(panel) {
+      if (!gsap || !panel || reduceMotion) return;
+      const pop = gsap.fromTo(panel, { autoAlpha: 0.7, scale: 0.96 }, { autoAlpha: 1, scale: 1, duration: 0.24, ease: 'power2.out', clearProps: 'transform,opacity,visibility' });
+      void runMotion(pop);
+    }
+
+    function bindSurfaceInteractions(container, state, { onPin, onUnpin, onFinishEdit, onSwitchEdit, onContentChange }) {
+      const panel = container.querySelector('.note-panel');
+      if (!panel) return;
+
+      panel.querySelector('[data-action="pin"]')?.addEventListener('click', onPin);
+      panel.querySelector('[data-action="unpin"]')?.addEventListener('click', onUnpin);
+      panel.querySelector('[data-action="edit"]')?.addEventListener('click', onSwitchEdit);
+      panel.querySelector('[data-action="finish-edit"]')?.addEventListener('click', onFinishEdit);
+
+      panel.querySelector('.preview-body')?.addEventListener('click', (event) => {
+        const task = event.target.closest('.preview-task');
+        const note = notes.find((item) => item.id === state.noteId);
+        if (!task || !note) return;
+        note.body = toggleTaskLine(note.body, Number(task.dataset.line));
+        onContentChange(false);
+      });
+
+      const title = panel.querySelector('.editor-title');
+      const body = panel.querySelector('.editor-body');
+      const markSaving = () => {
+        state.save = 'saving';
+        const label = panel.querySelector('.save-state');
+        if (label) { label.className = 'save-state saving'; label.innerHTML = '<i></i>自动保存中…'; }
+        window.clearTimeout(saveTimer);
+        saveTimer = window.setTimeout(() => {
+          state.save = 'saved';
+          const node = panel.querySelector('.save-state');
+          if (node) { node.className = 'save-state saved'; node.innerHTML = '<i></i>已自动保存'; }
+        }, 500);
+      };
+
+      title?.addEventListener('input', () => {
+        state.draft.title = title.value;
+        markSaving();
+      });
+      body?.addEventListener('input', () => {
+        state.draft.body = body.value;
+        markSaving();
+      });
+      title?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          body?.focus();
+        }
+      });
+
+      panel.querySelectorAll('.dock-color-picker button').forEach((swatch) => {
+        swatch.addEventListener('click', () => {
+          state.draft.color = swatch.dataset.color;
+          panel.querySelectorAll('.dock-color-picker button').forEach((item) => item.classList.toggle('is-active', item === swatch));
+          container.style.setProperty('--paper', PAPER[swatch.dataset.color]);
+          markSaving();
+        });
+      });
+
+      panel.querySelectorAll('[data-format]').forEach((button) => {
+        button.addEventListener('click', () => {
+          if (!body) return;
+          const { selectionStart: start, selectionEnd: end, value } = body;
+          const picked = value.slice(start, end);
+          const wrap = {
+            task: (t) => `- [ ] ${t || '待办'}`,
+            heading: (t) => `## ${t || '标题'}`,
+            bold: (t) => `**${t || '粗体'}**`,
+            list: (t) => `- ${t || '列表项'}`
+          }[button.dataset.format];
+          const next = value.slice(0, start) + wrap(picked) + value.slice(end);
+          body.value = next;
+          state.draft.body = next;
+          body.focus();
+          markSaving();
+        });
+      });
+    }
+
+    function bindPanel() {
+      panelHost.querySelector('.panel-dismiss-layer')?.addEventListener('click', () => void closePanel());
+      bindSurfaceInteractions(panelHost, panelState, {
+        onPin: () => void pinNote(panelState.noteId),
+        onUnpin: () => {},
+        onSwitchEdit: () => {
+          const note = activeNote();
+          if (!note) return;
+          panelState.mode = 'edit';
+          panelState.isNew = false;
+          panelState.draft = { title: note.title, body: note.body, color: note.color };
+          panelState.save = 'idle';
+          renderPanel();
+          panelHost.querySelector('.editor-body')?.focus();
+        },
+        onFinishEdit: () => {
+          commitPanelDraft(true);
+        },
+        onContentChange: () => renderPanel()
+      });
+    }
+
+    function commitPanelDraft(rerender = true) {
+      const note = activeNote();
+      if (!note || !panelState.draft) return;
+      const body = panelState.draft.body;
+      note.title = panelState.draft.title.trim() || derivedTitle(body) || '未命名便签';
+      note.body = body;
+      note.color = panelState.draft.color;
+      panelState.mode = 'preview';
+      panelState.isNew = false;
+      renderTabs();
+      if (rerender) {
+        renderPanel();
+        popAfterEdit(panelHost.querySelector('.note-panel'));
+      }
+    }
+
+    async function openNote(id) {
+      if (collapsed.value) await expandDock();
+      const note = notes.find((item) => item.id === id);
+      if (!note) return;
+
+      if (isPinned(id)) {
+        if (panelState.mode !== 'closed') await closePanel();
+        const entry = pinnedWindows.get(id);
+        const wasActive = activePinnedId === id;
+        activePinnedId = id;
+        entry.node.style.zIndex = String(++topZ);
+        if (wasActive) {
+          if (entry.mode === 'preview') enterPinnedEdit(id);
+          else finishPinnedEdit(id);
         }
         return;
       }
-      if (activeNote) setEditing(panel, activeNote, false);
-      activeNote = note;
-      items.forEach((item) => {
-        const isActive = item._note === note;
-        item.classList.toggle('active', isActive);
-        quickSetters.get(item)?.x(isActive ? 20 * peek() * inward() : 0);
-      });
-      fillPanel(panel, note);
-      panel.inert = false;
-      panel.setAttribute('aria-hidden', 'false');
-      panelOpen = true;
-      updatePanelState();
-      playPanelEntrance();
-    }
 
-    function closePanel(immediate = false) {
-      if (!panelOpen) return;
-      panelOpen = false;
-      if (panel.contains(document.activeElement)) tabOf(activeNote)?.focus({ preventScroll: true });
-      setEditing(panel, activeNote, false);
-      panel.inert = true;
-      panel.setAttribute('aria-hidden', 'true');
-      activeNote = null;
-      items.forEach((item) => item.classList.remove('active'));
-      resetRail();
-      updatePanelState();
-      playPanelExit(immediate);
-    }
+      activePinnedId = null;
 
-    function toggleTask(checkbox, note) {
-      if (!checkbox || !note) return;
-      const index = Number(checkbox.dataset.taskLine);
-      const lines = note.body.split('\n');
-      const checked = checkbox.classList.toggle('is-checked');
-      lines[index] = lines[index].replace(/^(\s*)(☐|☑|(-\s*)\[[ xX]\])/, (_, space, marker, dash) =>
-        space + (dash ? `${dash}[${checked ? 'x' : ' '}]` : checked ? '☑' : '☐'));
-      note.body = lines.join('\n');
-      checkbox.closest('.preview-task').classList.toggle('is-done', checked);
-      checkbox.setAttribute('aria-label', checked ? '标记为未完成' : '标记为完成');
-    }
-
-    function unpinNote(note) {
-      const card = pinned.get(note);
-      if (!card) return;
-      if (card.contains(document.activeElement)) tabOf(note)?.focus({ preventScroll: true });
-      setEditing(card, note, false);
-      pinned.delete(note);
-      tabOf(note)?.classList.remove('is-pinned');
-      resetRail();
-      updatePanelState();
-      card.inert = true;
-      if (reduceMotion) card.remove();
-      else card.animate([{ opacity: 1 }, { opacity: 0, transform: `translateX(${-inward() * 42}px) rotate(${-inward() * 2.5}deg)` }],
-        { duration: 220, easing: 'ease-in', fill: 'forwards' }).onfinish = () => card.remove();
-    }
-
-    function placeCard(card, x, y) {
-      card.style.left = `${clamp(0, Math.max(0, scene.clientWidth - card.offsetWidth), x)}px`;
-      card.style.top = `${clamp(0, Math.max(0, scene.clientHeight - card.offsetHeight), y)}px`;
-    }
-
-    function bindPinnedDrag(card) {
-      const handle = card.querySelector('.panel-toolbar');
-      let start;
-      handle.addEventListener('pointerdown', (event) => {
-        if (event.button !== 0 || event.target.closest('button')) return;
-        pinnedLayer.append(card);
-        start = { id: event.pointerId, x: event.clientX - card.offsetLeft, y: event.clientY - card.offsetTop };
-        handle.setPointerCapture(event.pointerId);
-      });
-      handle.addEventListener('pointermove', (event) => {
-        if (start?.id === event.pointerId) placeCard(card, event.clientX - start.x, event.clientY - start.y);
-      });
-      handle.addEventListener('lostpointercapture', () => { start = null; });
-    }
-
-    function pinNote(note, focus = false) {
-      if (!note || pinned.has(note)) return;
-      const wasOpen = activeNote === note && panelOpen;
-      const editing = wasOpen && panel.classList.contains('is-editing');
-      const x = panel.offsetLeft;
-      const y = panel.offsetTop - panel.offsetHeight / 2;
-      const width = panel.offsetWidth;
-      const height = panel.offsetHeight;
-      if (editing) setEditing(panel, note, false);
-      const card = panel.cloneNode(true);
-      card.className = 'note-panel pinned-note';
-      card.removeAttribute('style');
-      card.style.width = `min(${width}px, var(--paper-width))`;
-      card.style.height = `min(${height}px, 90%)`;
-      card.removeAttribute('aria-hidden');
-      card.inert = false;
-      fillPanel(card, note);
-      const pin = card.querySelector('.panel-pin');
-      pin.setAttribute('aria-label', `取消钉住：${note.title}`);
-      pin.title = '取消钉住';
-      pin.setAttribute('aria-pressed', 'true');
-      pin.addEventListener('click', () => unpinNote(note));
-      card.querySelector('.panel-edit').addEventListener('click', () => setEditing(card, note, !card.classList.contains('is-editing'), true));
-      card.querySelector('.panel-body').addEventListener('click', (event) => toggleTask(event.target.closest('[data-task-line]'), note));
-      pinnedLayer.append(card);
-      placeCard(card, x, y);
-      for (let step = 0; step < 12; step++) {
-        const left = card.offsetLeft;
-        const top = card.offsetTop;
-        if (![...pinned.values()].some((other) => Math.abs(other.offsetLeft - left) < 16 && Math.abs(other.offsetTop - top) < 16)) break;
-        placeCard(card, left + 24 * inward(), top + 24);
-        if (card.offsetLeft === left && card.offsetTop === top) break;
-      }
-      pinned.set(note, card);
-      tabOf(note)?.classList.add('is-pinned');
-      if (wasOpen) closePanel(true);
-      resetRail();
-      setEditing(card, note, editing);
-      bindPinnedDrag(card);
-      updatePanelState();
-      if (focus) pin.focus({ preventScroll: true });
-    }
-
-    panel.querySelector('.panel-edit').addEventListener('click', () => {
-      if (activeNote) setEditing(panel, activeNote, !panel.classList.contains('is-editing'), true);
-    });
-    panel.querySelector('.panel-pin').addEventListener('click', () => pinNote(activeNote, true));
-    panel.querySelector('.panel-body').addEventListener('click', (event) => toggleTask(event.target.closest('[data-task-line]'), activeNote));
-    scene.addEventListener('pointerdown', (event) => {
-      if (!event.target.closest('.note-panel, .dock-rail, .create-backdrop')) closePanel();
-    });
-
-    /* --- 新建便签 --- */
-
-    function setAutosave(state) {
-      const labels = { idle: '刷新后不保留', saving: '记录中…', saved: '已记下' };
-      autosave.dataset.state = state;
-      autosave.textContent = labels[state];
-    }
-
-    function scheduleAutosave() {
-      setAutosave('saving');
-      window.clearTimeout(autosaveTimer);
-      autosaveTimer = window.setTimeout(() => setAutosave('saved'), 700);
-    }
-
-    function openCreate() {
-      stopAuto();
-      markEngaged();
-      closePanel();
-      createOpen = true;
-      titleInput.value = '';
-      bodyInput.value = '';
-      selectedColor = SWATCHES[Math.floor(Math.random() * SWATCHES.length)];
-      palette.querySelectorAll('.color-swatch').forEach((s) => s.classList.toggle('is-selected', s.dataset.color === selectedColor));
-      backdrop.querySelector('.create-dialog').style.setProperty('--create-paper', selectedColor);
-      setAutosave('idle');
-      backdrop.classList.add('is-open');
-      addButton.classList.add('selected');
-      if (gsap && !reduceMotion) {
-        gsap.fromTo(
-          backdrop.querySelector('.create-dialog'),
-          { x: 34 * -inward(), autoAlpha: 0, scale: 0.9 },
-          { x: 0, autoAlpha: 1, scale: 1, duration: 0.46, ease: 'back.out(1.22)' }
-        );
-      }
-      window.setTimeout(() => titleInput.focus(), 180);
-    }
-
-    function closeCreate() {
-      if (!createOpen) return;
-      createOpen = false;
-      window.clearTimeout(autosaveTimer);
-      backdrop.classList.remove('is-open');
-      addButton.classList.remove('selected');
-    }
-
-    function saveDraft() {
-      const body = bodyInput.value.trim();
-      const title = titleInput.value.trim() || body.split('\n').find((l) => l.trim()) || '未命名便签';
-      if (!titleInput.value.trim() && !body) {
-        closeCreate();
+      if (panelState.mode !== 'closed' && panelState.noteId === id) {
+        if (panelState.mode === 'preview') {
+          panelState.mode = 'edit';
+          panelState.isNew = false;
+          panelState.draft = { title: note.title, body: note.body, color: note.color };
+          panelState.save = 'idle';
+          renderPanel();
+          panelHost.querySelector('.editor-body')?.focus();
+        } else {
+          commitPanelDraft(true);
+        }
         return;
       }
-      const note = { title: title.slice(0, 28), body, color: selectedColor };
-      addNote(note, true);
-      closeCreate();
-      openNote(note);
-      showToast(`“${note.title}”已保存`);
+
+      const seq = ++requestSeq;
+      stopPanelMotion();
+      if (panelState.mode === 'edit') commitPanelDraft(false);
+      const isSwitch = panelState.mode !== 'closed' && panelState.noteId !== id;
+      if (isSwitch) {
+        await animateOutCurrent();
+        if (seq !== requestSeq) return;
+      }
+
+      panelState.mode = 'preview';
+      panelState.noteId = id;
+      panelState.isNew = false;
+      panelState.draft = null;
+      actionNoteId = null;
+      syncTabClasses();
+      applyRestTransforms();
+      renderPanel();
+      const panel = panelHost.querySelector('.note-panel');
+      if (panel) playPanelEntrance(panel);
     }
 
-    palette.addEventListener('click', (event) => {
-      const swatch = event.target.closest('.color-swatch');
-      if (!swatch) return;
-      selectedColor = swatch.dataset.color;
-      palette.querySelectorAll('.color-swatch').forEach((s) => s.classList.toggle('is-selected', s === swatch));
-      backdrop.querySelector('.create-dialog').style.setProperty('--create-paper', selectedColor);
-    });
-
-    titleInput.addEventListener('input', scheduleAutosave);
-    bodyInput.addEventListener('input', scheduleAutosave);
-    backdrop.querySelector('.panel-close').addEventListener('click', saveDraft);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) saveDraft();
-    });
-    backdrop.querySelectorAll('[data-format]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const prefix = button.dataset.format === 'task' ? '- [ ] ' : button.dataset.format === 'heading' ? '## ' : '- ';
-        const start = bodyInput.selectionStart;
-        const value = bodyInput.value;
-        const needsBreak = start > 0 && value[start - 1] !== '\n';
-        const insert = `${needsBreak ? '\n' : ''}${prefix}`;
-        bodyInput.value = value.slice(0, start) + insert + value.slice(bodyInput.selectionEnd);
-        bodyInput.focus();
-        bodyInput.selectionStart = bodyInput.selectionEnd = start + insert.length;
-        scheduleAutosave();
-      });
-    });
-
-    /* --- 控制按钮 --- */
-
-    addButton.addEventListener('click', openCreate);
-
-    let collapsed = false;
-    let dualScreen = false;
-    let screen = 1;
-    let edge = 'right';
-    let screenY;
-    let drag;
-    let skipLauncherClick = false;
-    const monitors = [...scene.querySelectorAll('.screen-guide span')];
-    const collapseControl = rail.querySelector('[data-control="collapse"]');
-    collapseControl.addEventListener('click', () => {
-      markEngaged();
-      setCollapsed(true);
-    });
-
-    function applyScreen() {
-      const bounds = scene.getBoundingClientRect();
-      const rect = monitors[screen].getBoundingClientRect();
-      const left = rect.left - bounds.left - scene.clientLeft;
-      const right = rect.right - bounds.left - scene.clientLeft;
-      const top = rect.top - bounds.top - scene.clientTop;
-      const bottom = rect.bottom - bounds.top - scene.clientTop;
-      scene.style.setProperty('--monitor-left', `${left}px`);
-      scene.style.setProperty('--monitor-right', `${scene.clientWidth - right}px`);
-      scene.style.setProperty('--monitor-center', `${(top + bottom) / 2}px`);
-      scene.style.setProperty('--launcher-x', `${edge === 'left' ? left : right - launcher.offsetWidth}px`);
-      scene.style.setProperty('--launcher-y', `${clamp(top, bottom - launcher.offsetHeight, screenY ?? (top + bottom - launcher.offsetHeight) / 2)}px`);
-      scene.dataset.screen = String(screen);
-      side = edge;
-      scene.classList.toggle('dock-left', side === 'left');
+    async function closePanel(immediate = false) {
+      if (panelState.mode === 'closed') return;
+      const seq = ++requestSeq;
+      stopPanelMotion();
+      if (panelState.mode === 'edit') commitPanelDraft(false);
+      if (!immediate) {
+        await playPanelExit();
+        if (seq !== requestSeq) return;
+      }
+      panelState.mode = 'closed';
+      panelState.noteId = null;
+      panelState.isNew = false;
+      panelState.draft = null;
+      addButton.classList.remove('selected');
+      panelHost.innerHTML = '';
+      panelHost.classList.remove('open');
       resetRail();
     }
 
-    new ResizeObserver(() => {
-      if (dualScreen && !drag) applyScreen();
-      pinned.forEach((card) => placeCard(card, card.offsetLeft, card.offsetTop));
-    }).observe(scene);
+    /* ---- 钉住窗口（DockPanelView.vue L327-476） ---- */
 
-    function setCollapsed(next) {
-      if (collapsed === next) return;
-      if (next && !dualScreen) {
-        launcher.style.top = `${collapseControl.offsetTop + rail.offsetTop - rail.offsetHeight / 2 + collapseControl.offsetHeight / 2}px`;
+    function renderPinnedWindow(id) {
+      const entry = pinnedWindows.get(id);
+      const note = notes.find((item) => item.id === id);
+      if (!entry || !note) return;
+      const isEdit = entry.mode === 'edit';
+      entry.node.classList.toggle('edit', isEdit);
+      const paper = PAPER[entry.draft?.color ?? note.color] ?? PAPER.lemon;
+      entry.node.style.setProperty('--paper', paper);
+      entry.node.style.setProperty('--paper-ink', PAPER_INK);
+      entry.node.style.setProperty('--paper-ink-soft', PAPER_INK_SOFT);
+      entry.node.innerHTML = isEdit
+        ? editorMarkup(entry.draft, false, entry.save, true)
+        : previewMarkup(note, true);
+      bindSurfaceInteractions(entry.node, {
+        noteId: id,
+        get draft() { return entry.draft; },
+        get save() { return entry.save; },
+        set save(val) { entry.save = val; }
+      }, {
+        onPin: () => {},
+        onUnpin: () => void unpinNote(id),
+        onSwitchEdit: () => enterPinnedEdit(id),
+        onFinishEdit: () => finishPinnedEdit(id),
+        onContentChange: () => renderPinnedWindow(id)
+      });
+      bindPinDrag(entry.node, id);
+    }
+
+    function enterPinnedEdit(id) {
+      const entry = pinnedWindows.get(id);
+      const note = notes.find((item) => item.id === id);
+      if (!entry || !note) return;
+      entry.mode = 'edit';
+      entry.draft = { title: note.title, body: note.body, color: note.color };
+      entry.save = 'idle';
+      renderPinnedWindow(id);
+      entry.node.querySelector('.editor-body')?.focus();
+    }
+
+    function finishPinnedEdit(id) {
+      const entry = pinnedWindows.get(id);
+      const note = notes.find((item) => item.id === id);
+      if (!entry || !note || !entry.draft) return;
+      note.title = entry.draft.title.trim() || derivedTitle(entry.draft.body) || '未命名便签';
+      note.body = entry.draft.body;
+      note.color = entry.draft.color;
+      entry.mode = 'preview';
+      entry.draft = null;
+      renderTabs();
+      renderPinnedWindow(id);
+      popAfterEdit(entry.node.querySelector('.note-panel'));
+    }
+
+    async function pinNote(id) {
+      const note = notes.find((item) => item.id === id);
+      if (!note || isPinned(id)) return;
+      const startMode = panelState.mode === 'edit' ? 'edit' : 'preview';
+      if (panelState.mode === 'edit') commitPanelDraft(false);
+
+      const node = document.createElement('div');
+      node.className = 'pinned-window';
+      node.style.zIndex = String(++topZ);
+      const rect = scene.getBoundingClientRect();
+      const offset = (pinCascade++ % 6) * 24;
+      const maxLeft = Math.max(16, rect.width - 380 - 130);
+      const left = side.value === 'left'
+        ? clamp(120, maxLeft, 124 + offset)
+        : clamp(16, maxLeft, maxLeft - offset);
+      node.style.left = `${left}px`;
+      node.style.top = `${clamp(56, Math.max(56, rect.height - 490 - 24), 92 + offset)}px`;
+
+      const entry = {
+        node,
+        mode: startMode,
+        draft: startMode === 'edit' ? { title: note.title, body: note.body, color: note.color } : null,
+        save: 'idle'
+      };
+      pinnedWindows.set(id, entry);
+      activePinnedId = id;
+      pinnedLayer.append(node);
+      renderPinnedWindow(id);
+
+      await closePanel(true);
+      renderTabs();
+      showToast(`“${note.title || '未命名'}”已钉在桌面`);
+    }
+
+    async function unpinNote(id, immediate = false) {
+      const entry = pinnedWindows.get(id);
+      if (!entry) return;
+      if (entry.mode === 'edit') finishPinnedEdit(id);
+      if (!immediate && gsap && !reduceMotion) {
+        const panel = entry.node.querySelector('.note-panel');
+        if (panel) {
+          await animateVisibility(panel, {
+            autoAlpha: 0,
+            scale: 0.9,
+            x: 18 * -inward(),
+            rotation: 2.2 * -inward(),
+            duration: 0.22,
+            ease: 'power2.in'
+          });
+        }
       }
-      collapsed = next;
-      if (next) closePanel();
-      if (next && (rail.contains(document.activeElement) || pinnedLayer.contains(document.activeElement))) {
-        launcher.hidden = false;
-        launcher.focus({ preventScroll: true });
-      }
-      rail.inert = next;
-      pinnedLayer.inert = next;
-      scene.classList.toggle('is-collapsed', next);
-      launcher.getAnimations().forEach((animation) => animation.cancel());
-      launcher.inert = !next;
-      launcher.hidden = !next && reduceMotion;
-      options.onCollapse?.(next);
-      if (reduceMotion) return;
-      if (next) {
-        launcher.animate([{ opacity: 0, scale: '.72' }, { opacity: 1, scale: '1' }], {
-          delay: dualScreen ? 0 : 200, duration: 320, easing: 'cubic-bezier(.22,1.5,.36,1)', fill: 'backwards'
+      pinnedWindows.delete(id);
+      if (activePinnedId === id) activePinnedId = null;
+      entry.node.remove();
+      renderTabs();
+      resetRail();
+      showToast('已取消钉住');
+    }
+
+    function bindPinDrag(node, id) {
+      const header = node.querySelector('.panel-header, .editor-header');
+      if (!header) return;
+      header.addEventListener('pointerdown', (event) => {
+        activePinnedId = id;
+        node.style.zIndex = String(++topZ);
+        if (event.button !== 0 || event.target.closest('button, input, textarea, a, .panel-actions, .editor-header-actions, .dock-color-picker')) return;
+        const rect = scene.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
+        pinDrag = { id: event.pointerId, node, startX: event.clientX, startY: event.clientY, left: box.left - rect.left, top: box.top - rect.top, rect, box };
+        header.setPointerCapture(event.pointerId);
+        node.classList.add('is-dragging');
+      });
+      header.addEventListener('pointermove', (event) => {
+        if (!pinDrag || pinDrag.node !== node || event.pointerId !== pinDrag.id) return;
+        const left = clamp(8, pinDrag.rect.width - pinDrag.box.width - 8, pinDrag.left + event.clientX - pinDrag.startX);
+        const top = clamp(44, pinDrag.rect.height - pinDrag.box.height - 8, pinDrag.top + event.clientY - pinDrag.startY);
+        node.style.left = `${left}px`;
+        node.style.top = `${top}px`;
+      });
+      const end = (event) => {
+        if (!pinDrag || pinDrag.node !== node || event.pointerId !== pinDrag.id) return;
+        pinDrag = null;
+        node.classList.remove('is-dragging');
+        if (header.hasPointerCapture(event.pointerId)) header.releasePointerCapture(event.pointerId);
+      };
+      header.addEventListener('pointerup', end);
+      header.addEventListener('pointercancel', end);
+    }
+
+    /* ---- 收起与展开（DockView.vue L1060-1216） ---- */
+
+    function launcherHome() {
+      const rect = scene.getBoundingClientRect();
+      const button = collapseButton.getBoundingClientRect();
+      const x = side.value === 'left' ? 0 : rect.width - 40;
+      const y = button.width ? button.top - rect.top + button.height / 2 - 20 : rect.height / 2 - 20;
+      return { x, y: clamp(8, rect.height - 48, y) };
+    }
+
+    function placeLauncher(x, y) {
+      const rect = scene.getBoundingClientRect();
+      const left = clamp(0, rect.width - 40, x);
+      const top = clamp(8, rect.height - 48, y);
+      launcher.style.left = `${left}px`;
+      launcher.style.top = `${top}px`;
+      launcher.dataset.x = String(left);
+      launcher.dataset.y = String(top);
+      return { left, top };
+    }
+
+    async function collapseDock() {
+      if (collapsed.value || dockTransitioning) return;
+      dockTransitioning = true;
+      try {
+        await closePanel();
+        hideControls(true);
+        const home = launcherHome();
+
+        const hidePinned = [...pinnedWindows.values()].map(async (entry) => {
+          if (entry.mode === 'edit') finishPinnedEdit([...pinnedWindows.entries()].find(([, v]) => v === entry)[0]);
+          const panel = entry.node.querySelector('.note-panel');
+          if (gsap && panel && !reduceMotion) {
+            await animateVisibility(panel, { autoAlpha: 0, scale: 0.94, duration: 0.16, ease: 'power2.in' });
+          }
+          entry.node.classList.add('is-hidden');
         });
-      } else {
-        launcher.animate([{ opacity: 1, scale: '1' }, { opacity: 0, scale: '.78' }],
-          { duration: 160, easing: 'ease-in', fill: 'forwards' }).onfinish = () => { launcher.hidden = true; };
+
+        await Promise.all([
+          animateVisibility(rail, { autoAlpha: 0, x: 18 * -inward(), duration: 0.2, ease: 'power2.in' }),
+          ...hidePinned
+        ]);
+
+        collapsed.value = true;
+        scene.classList.add('is-collapsed');
+        rail.setAttribute('aria-hidden', 'true');
+        placeLauncher(home.x, home.y);
+        launcher.setAttribute('aria-expanded', 'false');
+
+        if (gsap && !reduceMotion) {
+          gsap.set(launcher, { autoAlpha: 0, scale: 0.72 });
+          await animateVisibility(launcher, { autoAlpha: 1, scale: 1, duration: 0.32, ease: 'back.out(1.8)' });
+        } else {
+          launcher.style.opacity = '1';
+          launcher.style.visibility = 'visible';
+        }
+        showToast('已收起，只留一颗圆钮');
+      } finally {
+        dockTransitioning = false;
+        if (expandRequested) {
+          expandRequested = false;
+          void expandDock();
+        }
       }
     }
 
-    function snapLauncher(from) {
-      const area = (rect) => Math.max(0, Math.min(from.right, rect.right) - Math.max(from.left, rect.left)) *
-        Math.max(0, Math.min(from.bottom, rect.bottom) - Math.max(from.top, rect.top));
-      const cx = (from.left + from.right) / 2;
-      const cy = (from.top + from.bottom) / 2;
-      const distance = (rect) => Math.hypot(cx - clamp(rect.left, rect.right, cx), cy - clamp(rect.top, rect.bottom, cy));
-      const rects = monitors.map((monitor) => monitor.getBoundingClientRect());
-      const scores = rects.map((rect) => area(rect) || -distance(rect));
-      if (scores[0] !== scores[1]) screen = scores[0] > scores[1] ? 0 : 1;
-      edge = cx <= (rects[screen].left + rects[screen].right) / 2 ? 'left' : 'right';
-      screenY = from.top - scene.getBoundingClientRect().top - scene.clientTop;
-      launcher.style.removeProperty('--drag-x');
-      launcher.style.removeProperty('--drag-y');
-      applyScreen();
-      if (!reduceMotion) {
-        const to = launcher.getBoundingClientRect();
-        launcher.animate([{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)` }, { transform: 'none' }], {
-          duration: 250, easing: 'cubic-bezier(.22,1,.36,1)'
-        });
+    async function expandDock() {
+      if (!collapsed.value) return;
+      if (dockTransitioning) {
+        expandRequested = true;
+        return;
+      }
+      dockTransitioning = true;
+      try {
+        if (gsap && !reduceMotion) {
+          await animateVisibility(launcher, { autoAlpha: 0, scale: 0.78, duration: 0.16, ease: 'power2.in' });
+        } else {
+          launcher.style.opacity = '0';
+          launcher.style.visibility = 'hidden';
+        }
+        const rect = scene.getBoundingClientRect();
+        setSide(Number(launcher.dataset.x ?? rect.width) + 20 < rect.width / 2 ? 'left' : 'right');
+        collapsed.value = false;
+        scene.classList.remove('is-collapsed');
+        rail.removeAttribute('aria-hidden');
+        launcher.setAttribute('aria-expanded', 'true');
+
+        if (gsap && !reduceMotion) {
+          gsap.set(rail, { autoAlpha: 0, x: 22 * -inward() });
+          await animateVisibility(rail, { autoAlpha: 1, x: 0, duration: 0.42, ease: 'back.out(1.35)' });
+          gsap.set(rail, { clearProps: 'opacity,visibility,transform' });
+        } else {
+          rail.style.opacity = '';
+          rail.style.visibility = '';
+        }
+
+        await Promise.all([...pinnedWindows.values()].map(async (entry) => {
+          entry.node.classList.remove('is-hidden');
+          const panel = entry.node.querySelector('.note-panel');
+          if (gsap && panel && !reduceMotion) {
+            await new Promise((resolve) => {
+              gsap.fromTo(panel, { autoAlpha: 0, scale: 0.94 }, { autoAlpha: 1, scale: 1, duration: 0.24, ease: 'power2.out', clearProps: 'transform,opacity,visibility', onComplete: resolve });
+            });
+          }
+        }));
+      } finally {
+        dockTransitioning = false;
       }
     }
 
-    function leaveDualScreen() {
-      if (!dualScreen) return;
-      dualScreen = false;
-      drag = null;
-      launcher.getAnimations().forEach((animation) => animation.cancel());
-      launcher.style.removeProperty('--drag-x');
-      launcher.style.removeProperty('--drag-y');
-      launcher.classList.remove('is-dragging');
-      scene.classList.remove('is-dual-screen');
-      launcher.setAttribute('aria-label', '展开便签栏');
-      delete scene.dataset.screen;
+    function setSide(next) {
+      if (side.value === next) return;
+      side.value = next;
+      scene.classList.toggle('dock-left', next === 'left');
+      scene.classList.toggle('dock-right', next === 'right');
+      controlsTimeline?.kill();
+      controlsTimeline = null;
+      resetRail();
     }
+
+    /* ---- 圆钮拖拽换边（DockView.vue L1237-1296） ---- */
 
     launcher.addEventListener('pointerdown', (event) => {
-      skipLauncherClick = false;
-      if (!dualScreen || event.button !== 0 || !event.isPrimary) return;
-      const { left, top } = launcher.getBoundingClientRect();
-      launcher.getAnimations().forEach((animation) => animation.cancel());
-      const bounds = scene.getBoundingClientRect();
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
-        left: left - bounds.left - scene.clientLeft, top: top - bounds.top - scene.clientTop, moved: false };
-      launcher.setPointerCapture(event.pointerId);
-    });
-    launcher.addEventListener('pointermove', (event) => {
-      if (drag?.id !== event.pointerId) return;
-      const dx = event.clientX - drag.x;
-      const dy = event.clientY - drag.y;
-      if (!drag.moved && Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
-      drag.moved = true;
-      launcher.classList.add('is-dragging');
-      launcher.style.setProperty('--drag-x', `${clamp(0, scene.clientWidth - launcher.offsetWidth, drag.left + dx)}px`);
-      launcher.style.setProperty('--drag-y', `${clamp(0, scene.clientHeight - launcher.offsetHeight, drag.top + dy)}px`);
-    });
-    function finishDrag(event) {
-      if (drag?.id !== event.pointerId) return;
-      const moved = drag.moved;
-      drag = null;
-      launcher.classList.remove('is-dragging');
-      skipLauncherClick = moved;
-      if (moved && event.type === 'pointerup') snapLauncher(launcher.getBoundingClientRect());
-      else if (moved) {
-        launcher.style.removeProperty('--drag-x');
-        launcher.style.removeProperty('--drag-y');
+      if (event.button !== 0 || !collapsed.value) return;
+      if (dockTransitioning) {
+        expandRequested = true;
+        return;
       }
-    }
-    launcher.addEventListener('pointerup', finishDrag);
-    launcher.addEventListener('pointercancel', finishDrag);
-    launcher.addEventListener('lostpointercapture', finishDrag);
-    launcher.addEventListener('click', (event) => {
-      if (skipLauncherClick && event.detail) return;
-      setCollapsed(false);
-      items[0]?.focus({ preventScroll: true });
+      const rect = scene.getBoundingClientRect();
+      dragState = {
+        id: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        baseX: Number(launcher.dataset.x ?? rect.width - 40),
+        baseY: Number(launcher.dataset.y ?? rect.height / 2 - 20),
+        moved: false
+      };
+      launcher.setPointerCapture(event.pointerId);
+      launcher.classList.add('is-dragging');
     });
 
-    document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') return;
-      if (createOpen) saveDraft();
-      else if (panelOpen) closePanel();
+    launcher.addEventListener('pointermove', (event) => {
+      if (!dragState || event.pointerId !== dragState.id) return;
+      const dx = event.clientX - dragState.startX;
+      const dy = event.clientY - dragState.startY;
+      if (!dragState.moved && Math.hypot(dx, dy) < COLLAPSED_DRAG_THRESHOLD) return;
+      dragState.moved = true;
+      placeLauncher(dragState.baseX + dx, dragState.baseY + dy);
     });
 
-    /* --- Toast --- */
-
-    function showToast(message) {
-      toast.textContent = message;
-      toast.classList.add('is-open');
-      window.clearTimeout(toastTimer);
-      toastTimer = window.setTimeout(() => toast.classList.remove('is-open'), 1800);
+    function endDrag(event, cancelled) {
+      if (!dragState || event.pointerId !== dragState.id) return;
+      const moved = dragState.moved;
+      dragState = null;
+      launcher.classList.remove('is-dragging');
+      if (launcher.hasPointerCapture(event.pointerId)) launcher.releasePointerCapture(event.pointerId);
+      if (cancelled) return;
+      if (!moved) { void expandDock(); return; }
+      const rect = scene.getBoundingClientRect();
+      const x = Number(launcher.dataset.x ?? 0);
+      const toLeft = x + 20 < rect.width / 2;
+      setSide(toLeft ? 'left' : 'right');
+      placeLauncher(toLeft ? 0 : rect.width - 40, Number(launcher.dataset.y ?? 0));
+      scene.classList.remove('is-multiscreen');
+      showToast(toLeft ? '已吸附到左侧屏幕边缘' : '已吸附到右侧屏幕边缘');
     }
 
-    /* --- 自动演示 --- */
-
-    function magnify(index) {
-      const target = items[clamp(0, items.length - 1, index)];
-      if (!target) return;
-      const direction = inward();
-      const k = peek();
-      items.forEach((item, i) => {
-        const distance = Math.abs(i - items.indexOf(target));
-        const influence = clamp(0, 1, 1 - distance / 1.6);
-        const setter = quickSetters.get(item);
-        if (setter) {
-          setter.scaleX(1 + influence * 0.14);
-          setter.scaleY(1 + influence * 0.14);
-          setter.x(item === target ? 20 * k * direction : 22 * k * direction * influence * 0.9);
-        }
-        item.classList.toggle('nearest', item === target);
-      });
-      showControls();
-    }
-
-    function exampleNote(index) {
-      return items.find((item) => item._note.example === index)?._note;
-    }
-
-    function startAuto() {
-      if (introPlayed || userEngaged || autoTimer || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      autoTimer = window.setTimeout(() => {
-        autoTimer = null;
-        if (userEngaged || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        const note = exampleNote(1);
-        if (!note) return;
-        introPlayed = true;
-        magnify(items.indexOf(tabOf(note)));
-        openNote(note, { automatic: true });
-      }, 1100);
-    }
-
-    function stopAuto() {
-      window.clearTimeout(autoTimer);
-      autoTimer = null;
-    }
-
-    function markEngaged() {
-      userEngaged = true;
-      stopAuto();
-    }
-
-    scene.addEventListener('pointerdown', markEngaged);
-    scene.addEventListener('focusin', markEngaged);
-
-    scene.addEventListener('pointerleave', () => {
-      if (!userEngaged) return;
-      resetRail();
+    launcher.addEventListener('pointerup', (event) => endDrag(event, false));
+    launcher.addEventListener('pointercancel', (event) => endDrag(event, true));
+    launcher.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      void expandDock();
     });
 
-    /* --- 拖拽排序（对齐 createNoteSortable 的参数） --- */
+    collapseButton.addEventListener('click', () => void collapseDock());
+    addButton.addEventListener('click', () => void createNote());
 
-    function syncItemsFromDom() {
-      items.length = 0;
-      noteList.querySelectorAll('.note-tab').forEach((tab) => items.push(tab));
-    }
+    /* ---- 键盘 Escape 关闭面板 ---- */
 
-    function setupSortable() {
-      const Sortable = window.Sortable;
-      if (!Sortable || sortable || items.length < 2) return;
+    scene.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && panelState.mode !== 'closed') {
+        void closePanel();
+      }
+    });
+
+    /* ---- 拖拽排序（sortable.ts + DockView.vue L925-995） ---- */
+
+    function refreshSortable() {
+      if (!Sortable) return;
+      const wanted = notes.length >= 2;
+      if (sorting) return;
+      if (wanted === Boolean(sortable)) return;
+      sortable?.destroy();
+      sortable = null;
+      if (!wanted) return;
       sortable = Sortable.create(noteList, {
         draggable: '.note-tab',
         delay: 240,
@@ -960,174 +1252,204 @@
         fallbackOnBody: false,
         animation: reduceMotion ? 0 : 230,
         easing: 'cubic-bezier(.22,1,.36,1)',
-        filter: "button,a,input,textarea,select,[contenteditable='true']",
+        filter: 'button,a,input,textarea,select,[contenteditable="true"]',
         preventOnFilter: false,
         ghostClass: 'note-sort-ghost',
         chosenClass: 'note-sort-chosen',
         dragClass: 'note-sort-drag',
-        onStart() {
+        onStart: () => {
           sorting = true;
-          actionNote = null;
-          peekNote = null;
-          stopAuto();
+          noteList.classList.add('sorting');
+          actionNoteId = null;
+          peekNoteId = null;
           hoverTimers.forEach((timer) => window.clearTimeout(timer));
-          const tabs = [...noteList.querySelectorAll('.note-tab')];
+          hoverTimers.clear();
+          const tabs = noteList.querySelectorAll('.note-tab');
           if (gsap) {
             gsap.killTweensOf(tabs);
             gsap.set(tabs, { clearProps: 'transform' });
-          } else {
-            tabs.forEach((tab) => (tab.style.transform = ''));
           }
           quickSetters.clear();
-          noteList.classList.add('sorting');
         },
-        onEnd(event) {
-          sorting = false;
-          noteList.classList.remove('sorting');
+        onEnd: (event) => {
           dragEndedAt = Date.now();
-          syncItemsFromDom();
-          setupQuickSetters();
-          resetRail();
-          if (event.oldIndex === undefined || event.newIndex === undefined) return;
-          if (event.oldIndex !== event.newIndex) showToast('便签顺序已保存');
-        },
-        onCancel() {
           sorting = false;
           noteList.classList.remove('sorting');
-          setupQuickSetters();
+          if (event.oldIndex !== undefined && event.newIndex !== undefined && event.oldIndex !== event.newIndex) {
+            const [moved] = notes.splice(event.oldIndex, 1);
+            notes.splice(event.newIndex, 0, moved);
+            renderTabs();
+            showToast('顺序已更新');
+          } else {
+            setupQuickSetters();
+            applyRestTransforms();
+          }
         }
       });
     }
 
-    /** 步骤 04 的演示：用 FLIP 把一张便签移到新位置 */
-    function reorderDemo() {
-      if (items.length < 3) return;
-      const from = reorderToggle ? 2 : 0;
-      const to = reorderToggle ? 0 : 2;
-      reorderToggle = !reorderToggle;
+    /* ---- 初始化 & 入场动画（DockView.vue L1452-1467） ---- */
 
-      const before = new Map();
-      [...noteList.querySelectorAll('.note-tab')].forEach((tab) => before.set(tab, tab.getBoundingClientRect().top));
+    renderTabs();
+    renderPanel();
 
-      const tabs = [...noteList.querySelectorAll('.note-tab')];
-      const moved = tabs[from];
-      const anchor = tabs[to];
-      noteList.insertBefore(moved, from < to ? anchor.nextSibling : anchor);
-
-      syncItemsFromDom();
-      setupQuickSetters();
-      moved.classList.add('note-sort-chosen');
-
-      if (!reduceMotion) {
-        items.forEach((tab) => {
-          tab.getAnimations().filter((animation) => animation.id === 'note-reorder').forEach((animation) => animation.cancel());
-          const delta = (before.get(tab) ?? 0) - tab.getBoundingClientRect().top;
-          if (Math.abs(delta) < 1) return;
-          tab.animate([{ translate: `0 ${delta}px` }, { translate: 'none' }], {
-            id: 'note-reorder', duration: 230, easing: 'cubic-bezier(.22,1,.36,1)'
-          });
-        });
-      }
-      window.setTimeout(() => moved.classList.remove('note-sort-chosen'), 500);
+    if (gsap && !reduceMotion) {
+      gsap.from(rail, { x: 80 * -inward(), autoAlpha: 0, duration: 0.8, delay: 0.18, ease: 'back.out(1.2)', clearProps: 'transform,opacity,visibility' });
+      gsap.from('.note-tab', { x: 24 * -inward(), autoAlpha: 0, duration: 0.45, stagger: 0.045, delay: 0.38, ease: 'power3.out', clearProps: 'transform,opacity,visibility', onComplete: applyRestTransforms });
     }
 
-    /* --- 挂载动画（对齐 DockView 的 gsap.context / matchMedia） --- */
-
-    function mount() {
-      if (mounted) return;
-      mounted = true;
-      if (!gsap || reduceMotion) {
-        showControls();
-        return;
-      }
-      gsap
-        .timeline()
-        .fromTo(rail, { x: 80 }, { x: 0, duration: 0.8, delay: mountDelay, ease: 'back.out(1.2)' })
-        .from(noteList.querySelectorAll('.note-tab'), { x: 24, autoAlpha: 0, duration: 0.45, stagger: 0.045, ease: 'power3.out' }, `-=0.42`)
-        .from(rail.querySelectorAll('.rail-controls button'), { autoAlpha: 0, scale: 0.6, duration: 0.4, stagger: 0.1, ease: 'back.out(1.7)' }, '-=0.3')
-        .add(() => showControls());
-    }
-
-    NOTES.slice(0, noteCount).forEach((note, example) => addNote({ ...note, example }));
-    setupSortable();
-
-    if ('IntersectionObserver' in window) {
-      const io = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) {
-              mount();
-              startAuto();
-            } else {
-              stopAuto();
-              resetRail();
-            }
-          });
-        },
-        { threshold: 0.3 }
-      );
-      io.observe(scene);
-    } else {
-      mount();
-      startAuto();
-    }
+    /* ---- 对外步骤条接口 ---- */
 
     return {
-      run(action) {
-        markEngaged();
+      magnify() {
+        const tab = noteList.querySelectorAll('.note-tab')[1];
+        if (!tab) return;
+        const rect = tab.getBoundingClientRect();
+        queueRailMove(rect.top + rect.height / 2, tab);
+        window.setTimeout(() => {
+          resetRail();
+          hideControls();
+        }, 1500);
+      },
+      revealActions() {
+        const tab = noteList.querySelectorAll('.note-tab')[1];
+        if (!tab) return;
+        const id = tab.dataset.id;
+        showControls();
+        peekNoteId = id;
+        actionNoteId = id;
+        syncTabClasses();
+        const rect = tab.getBoundingClientRect();
+        queueRailMove(rect.top + rect.height / 2, tab);
+      },
+      openNote(index = 1) {
+        const tab = noteList.querySelectorAll('.note-tab')[index];
+        if (tab) void openNote(tab.dataset.id);
+      },
+      reorder() {
+        const tabs = [...noteList.querySelectorAll('.note-tab')];
+        if (tabs.length < 2) return;
+        const first = tabs[0];
+        const second = tabs[1];
+        if (gsap && !reduceMotion) {
+          gsap.to(first, { y: second.offsetTop - first.offsetTop, duration: 0.34, ease: 'power2.inOut' });
+          gsap.to(second, {
+            y: first.offsetTop - second.offsetTop,
+            duration: 0.34,
+            ease: 'power2.inOut',
+            onComplete: () => {
+              const [moved] = notes.splice(0, 1);
+              notes.splice(1, 0, moved);
+              renderTabs();
+            }
+          });
+        } else {
+          const [moved] = notes.splice(0, 1);
+          notes.splice(1, 0, moved);
+          renderTabs();
+        }
+      },
+      collapse: () => void collapseDock(),
+      expand: () => void expandDock(),
+      pin(index = 1) {
+        const tab = noteList.querySelectorAll('.note-tab')[index];
+        if (!tab) return;
+        const id = tab.dataset.id;
+        void openNote(id);
+        window.setTimeout(() => void pinNote(id), 620);
+      },
+      dragScreen() {
+        void collapseDock();
+        scene.classList.add('is-multiscreen');
+        const rect = scene.getBoundingClientRect();
+        window.setTimeout(() => {
+          setSide('left');
+          placeLauncher(0, clamp(8, rect.height - 48, rect.height * 0.36));
+          window.setTimeout(() => showToast('已吸附到左侧屏幕边缘'), 460);
+        }, 520);
+      },
+      async reset() {
+        for (const id of [...pinnedWindows.keys()]) {
+          await unpinNote(id, true);
+        }
+        if (collapsed.value) await expandDock();
+        scene.classList.remove('is-multiscreen');
+        setSide('right');
+        await closePanel(true);
+        hideControls(true);
         resetRail();
-        if (createOpen) saveDraft();
-        if (action === 'screens') {
-          if (dualScreen) {
-            leaveDualScreen();
-          } else {
-            dualScreen = true;
-            screen = side === 'left' ? 0 : 1;
-            edge = side;
-            screenY = undefined;
-            scene.classList.add('is-dual-screen');
-            applyScreen();
-            setCollapsed(true);
-            applyScreen();
-          }
-          return;
-        }
-        if (action === 'collapse') {
-          setCollapsed(!collapsed);
-          return;
-        }
-        setCollapsed(false);
-        if (action === 'reorder' || action === 'pin') {
-          closePanel();
-          if (action === 'reorder') reorderDemo();
-          else [1, 2].forEach((index) => pinNote(exampleNote(index)));
-          return;
-        }
-        const note = [1, 0, 2].map(exampleNote).find((note) => note && !pinned.has(note)) || exampleNote(1);
-        if (note) openNote(note);
       }
     };
   }
 
+  /* ---------------- 挂载 ---------------- */
+
   const scene = document.querySelector('[data-dock-mount]');
-  const controls = document.querySelector('[data-steps]');
-  if (scene && controls) {
-    const collapseButton = controls.querySelector('[data-demo="collapse"]');
-    const demo = createDock(scene, NOTES.length, {
-      onCollapse: (collapsed) => collapseButton.setAttribute('aria-pressed', String(collapsed))
+  const demo = scene ? createDock(scene) : null;
+
+  /* ---------------- 步骤条 ---------------- */
+
+  const stepList = document.querySelector('[data-steps]');
+  if (stepList && demo) {
+    const captions = {
+      magnify: ['01 / 靠近', '把指针移向右侧便签，感受距离带来的变化。'],
+      actions: ['02 / 停留', '停留片刻，归档与删除出现在纸边。'],
+      panel: ['03 / 展开', '点击纸边展开内容；也可以试着勾选任务。'],
+      reorder: ['04 / 排序', '按住纸边再上下拖动，让常用便签更顺手。'],
+      collapse: ['05 / 收起', '整条便签栏收起，只留一颗贴边的圆钮。'],
+      pin: ['06 / 钉住', '点面板上的「置顶」，这张便签就留在桌面上。'],
+      drag: ['07 / 换屏', '拖住圆钮越过屏幕边界，松手即吸附到新边缘。']
+    };
+    const steps = [...stepList.querySelectorAll('.step')];
+    let timer = null;
+    const run = async (name) => {
+      window.clearTimeout(timer);
+      await demo.reset();
+      document.querySelector('[data-demo-state]').textContent = captions[name][0];
+      document.querySelector('[data-demo-caption]').textContent = captions[name][1];
+      if (name === 'magnify') demo.magnify();
+      if (name === 'actions') demo.revealActions();
+      if (name === 'panel') timer = window.setTimeout(() => demo.openNote(1), 120);
+      if (name === 'reorder') timer = window.setTimeout(() => demo.reorder(), 120);
+      if (name === 'collapse') timer = window.setTimeout(() => demo.collapse(), 120);
+      if (name === 'pin') demo.pin(1);
+      if (name === 'drag') demo.dragScreen();
+    };
+    steps.forEach((step) => {
+      step.querySelector('button').addEventListener('click', () => {
+        steps.forEach((other) => {
+          other.classList.toggle('is-active', other === step);
+          other.querySelector('button').setAttribute('aria-pressed', String(other === step));
+        });
+        void run(step.dataset.demo);
+      });
     });
-    controls.hidden = false;
-    controls.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-demo]');
-      if (button) demo.run(button.dataset.demo);
-    });
-    document.querySelector('a[href="#interactions"]').addEventListener('click', (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      if (location.hash !== '#interactions') history.pushState(null, '', '#interactions');
-      scene.closest('figure').scrollIntoView();
-      controls.querySelector('[data-demo="panel"]').focus({ preventScroll: true });
-      demo.run('panel');
-    });
+    steps.forEach((step, i) => step.querySelector('button').setAttribute('aria-pressed', String(i === 0)));
+  }
+
+  /* ---------------- 滚动显现 ---------------- */
+
+  const reveals = [...document.querySelectorAll('[data-reveal]')];
+  if ('IntersectionObserver' in window && !reduceMotion) {
+    reveals.forEach((node) => { node.style.opacity = '0'; node.style.transform = 'translateY(14px)'; });
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        entry.target.style.transition = 'opacity .6s cubic-bezier(.22,1,.36,1), transform .6s cubic-bezier(.22,1,.36,1)';
+        entry.target.style.opacity = '1';
+        entry.target.style.transform = 'none';
+        observer.unobserve(entry.target);
+      });
+    }, { threshold: 0.08 });
+    reveals.forEach((node) => observer.observe(node));
+  }
+
+  /* ---------------- 顶栏阴影 ---------------- */
+
+  const header = document.getElementById('siteHeader');
+  if (header) {
+    const onScroll = () => header.classList.toggle('is-scrolled', window.scrollY > 8);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
   }
 })();
